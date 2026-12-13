@@ -2,6 +2,8 @@
   lib,
   rustPlatform,
   pkg-config,
+  openssh,
+  libnotify,
   qt6,
   libxkbcommon,
   wayland,
@@ -21,13 +23,10 @@ let
     ]
   );
   # Shared with the dev shell. qtbase's setup hook points QMAKE at qtbase
-  # alone, which lacks Qml and Quick. build.rs names libghostty-vt before the
-  # cxx-qt C++ archive that calls into it, so GNU ld drops it: name it again
-  # at the end of the link.
+  # alone, which lacks Qml and Quick.
   buildEnv = ''
     export QMAKE=${qtEnv}/bin/qmake
     export LIBGHOSTTY_VT_DIR=${libghostty-vt}
-    export RUSTFLAGS="''${RUSTFLAGS:-} -C link-arg=${libghostty-vt}/lib/libghostty-vt.a"
   '';
 in
 rustPlatform.buildRustPackage {
@@ -52,9 +51,9 @@ rustPlatform.buildRustPackage {
     "-p"
     "little-arms"
   ];
-  # Some rex-client tests need a real ssh-agent and sockets and hang in the
-  # build sandbox; run them with `cargo test` instead.
-  doCheck = false;
+  # The SSH agent timeout test uses ssh-add against its own Unix socket.
+  nativeCheckInputs = [ openssh ];
+  qtWrapperArgs = [ "--suffix PATH : ${lib.makeBinPath [ libnotify ]}" ];
 
   nativeBuildInputs = [
     pkg-config
