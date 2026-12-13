@@ -67,13 +67,6 @@ fn main() {
     let vt_lib = vt_dir.join("lib");
     println!("cargo::rerun-if-changed={}", vt_lib.join("libghostty-vt.a").display());
     println!("cargo::rustc-link-search=native={}", vt_lib.display());
-    if vt_lib.join("libghostty-vt.a").is_file() {
-        println!("cargo::rustc-link-lib=static=ghostty-vt");
-    } else {
-        // A shared-only prefix: find it at run time too.
-        println!("cargo::rustc-link-arg=-Wl,-rpath,{}", vt_lib.display());
-        println!("cargo::rustc-link-lib=ghostty-vt");
-    }
     // xkbcommon and wayland-client, for reading the compositor's keymap
     // (cpp/xkb_keymap.cpp). Both come with qt6-wayland.
     let mut system_includes = Vec::new();
@@ -125,4 +118,12 @@ fn main() {
     // headers work the same for the static library.
     let builder = system_includes.iter().fold(builder, |b, dir| b.include_dir(dir));
     builder.include_dir(vt_dir.join("include")).build();
+    // After build(): a linker that reads archives in order needs this after the C++ that calls it.
+    if vt_lib.join("libghostty-vt.a").is_file() {
+        println!("cargo::rustc-link-lib=static=ghostty-vt");
+    } else {
+        // A shared-only prefix: find it at run time too.
+        println!("cargo::rustc-link-arg=-Wl,-rpath,{}", vt_lib.display());
+        println!("cargo::rustc-link-lib=ghostty-vt");
+    }
 }
