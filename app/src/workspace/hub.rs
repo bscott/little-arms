@@ -14,15 +14,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cxx_qt::CxxQtThread;
-use cxx_qt_lib::QString;
+use cxx_qt::{CxxQtThread, CxxQtType};
+use cxx_qt_lib::{QByteArray, QString};
 use rex_client::{ClientInfo, Control, Endpoint, Event};
 use serde_json::{json, Map, Value};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::AbortHandle;
 
 use super::forward::{Forwards, Link};
-use super::{order_from, qobject, Command, Dirty, HostInput, SharedOpened, State, SHELL};
+use super::{order_from, qobject, Command, Dirty, HostInput, PasteTarget, SharedOpened, State, SHELL};
 
 pub(super) const LOCAL: &str = "local";
 
@@ -173,6 +173,8 @@ pub(super) enum HostCmd {
     Quit,
     /// Dropped once handled: everything sent before it has been handled.
     Flush(std::sync::mpsc::Sender<()>),
+    /// Verify the shortcut's named pane at its position in this host's input queue.
+    VerifyImageFocus { connection: u64, session: String, block: String, revision: u64, done: oneshot::Sender<()> },
 }
 
 /// What changed on a host since its last update. `None` fields didn't.
@@ -212,6 +214,7 @@ enum HostMsg {
     Clipboard { block: String, text: String },
     /// A link from openLink, ready to open (or not, with `error`).
     Link { key: String, url: String, original: String, forwarded: bool, error: String },
+    ImageFinished(Result<(), rex_client::UploadError>),
 }
 
 /// The hub's copy of what a listed host last published.
@@ -220,9 +223,31 @@ struct Cache {
     current: String,
     attached: HashSet<String>,
     view: String,
+    view_session: String,
+    view_connection: Option<(u64, u64)>,
     blocks: Map<String, Value>,
     order: Vec<String>,
     sessions: Vec<Value>,
+}
+
+impl Cache {
+    fn displayed_view(&self) -> Option<(&str, &str, String)> {
+        if self.current.is_empty() || self.current != self.view_session || self.view.is_empty() {
+            return None;
+        }
+        let token = self.view_connection.map(|(generation, connection)| connection_token(generation, connection))
+            .unwrap_or_default();
+        Some((&self.view, &self.current, token))
+    }
+
+    fn has_terminal(&self, session: &str, block: &str) -> bool {
+        self.attached.contains(session) && self.blocks.contains_key(block) && self.sessions.iter().any(|s| {
+            s["session_id"].as_str() == Some(session)
+                && s["windows"].as_array().into_iter().flatten().any(|w| {
+                    w["block_ids"].as_array().into_iter().flatten().any(|b| b.as_str() == Some(block))
+                })
+        })
+    }
 }
 
 /// A host's connection, whether or not it's up right now.
@@ -247,6 +272,10 @@ struct Slot {
     /// Port forwards for the host's localhost links.
     forwards: Forwards,
     generation: u64,
+    /// Incremented on every successful control connection, including reconnects.
+    connection: u64,
+    /// The new connection has published its own views, not the retained cache.
+    image_ready: bool,
     /// The last show/hide token sent to this host.
     token: u64,
     wake: Arc<Notify>,
@@ -275,8 +304,16 @@ impl Drop for Slot {
     }
 }
 
+struct ImagePaste {
+    target: PasteTarget,
+    token: String,
+    // Closing this receiver interrupts the transfer, without a polling task.
+    live: Option<oneshot::Receiver<()>>,
+}
+
 struct Hub {
     qt: CxxQtThread<qobject::Workspace>,
+    image: Option<ImagePaste>,
     tx: mpsc::UnboundedSender<HostMsg>,
     /// The local server first, then remote hosts sorted by label.
     slots: Vec<Slot>,
@@ -310,6 +347,7 @@ pub(super) async fn run(
     let has_launch = launch.is_some();
     let mut hub = Hub {
         qt,
+        image: None,
         tx,
         slots: Vec::new(),
         active: LOCAL.into(),
@@ -337,6 +375,7 @@ pub(super) async fn run(
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
                 hub.host_msg(msg);
+                hub.invalidate_image_target();
             }
         }
         hub.publish_dirty();
@@ -409,6 +448,8 @@ struct HostTask {
     opened: SharedOpened,
     forwards: Forwards,
     state: Option<State>,
+    /// Matches the hub's Ready count, even when parking discards State.
+    connection: u64,
     theme: Option<Value>,
     /// The last show/hide token from the hub.
     token: u64,
@@ -472,18 +513,13 @@ impl HostTask {
                     }
                     delay = Duration::from_millis(400);
                     self.decided = None;
-                    match self.state.as_mut() {
-                        Some(st) => st.rebind(control.clone(), endpoint.clone(), &boot),
-                        None => {
-                            let mut st = State::new(control.clone(), endpoint.clone(), self.local, self.me.clone(), self.opened.clone());
-                            st.rebind(control.clone(), endpoint.clone(), &boot);
-                            self.state = Some(st);
-                        }
-                    }
-                    if let Some(st) = self.state.as_mut() {
-                        st.theme = self.theme.clone().or(st.theme.take());
-                        st.attach_missing().await;
-                    }
+                    self.connection = self.connection.checked_add(1).expect("connection generation exhausted");
+                    let st = self.state.get_or_insert_with(|| {
+                        State::new(control.clone(), endpoint.clone(), self.local, self.me.clone(), self.opened.clone())
+                    });
+                    st.rebind(control.clone(), endpoint.clone(), connection_token(self.generation, self.connection), &boot);
+                    st.theme = self.theme.clone().or(st.theme.take());
+                    st.attach_missing().await;
                     let ready = HostMsg::Ready { key: self.key.clone(), generation: self.generation, control, endpoint, status };
                     if self.hub.send(ready).is_err() {
                         return;
@@ -708,6 +744,17 @@ impl HostTask {
                 if let Some(st) = self.state.as_ref() {
                     st.control.settled(&["client.key", "block.event"], Duration::from_millis(350)).await;
                 }
+            }
+            HostCmd::VerifyImageFocus { connection, session, block, revision, done } => {
+                let Some(st) = self.state.as_ref() else { return };
+                if self.decided != Some(true) || self.connection != connection || st.current != session || done.is_closed()
+                    || focused_image_revision(st.view(), &session, &block) != Some(revision) { return; }
+                // session.view is unordered. Queue a read-only block action behind earlier
+                // keys and focus moves before handing the socket back to normal input.
+                let ordered = st.control.clone().with_timeout(VERIFY_TIMEOUT).start("client.action", json!({
+                    "action": "com.superlogical.terminal.title", "session_id": session, "block_id": block
+                }));
+                tokio::spawn(async move { if ordered.await.is_ok() { let _ = done.send(()); } });
             }
             HostCmd::Command(Command::OpenLink(block, url)) => self.open_link(&block, url),
             HostCmd::Command(cmd) => {
@@ -943,6 +990,7 @@ impl State {
             retries: HashMap::new(),
             next_stream: 1,
             connection: 0,
+            connection_token: String::new(),
             owned: HashMap::new(),
             me: String::new(),
             sizes: HashMap::new(),
@@ -955,9 +1003,10 @@ impl State {
 
     /// Take a fresh connection's bootstrap. Streams and ownership belong to
     /// the old connection, so they start over; sizes are kept and re-sent.
-    fn rebind(&mut self, control: Control, endpoint: Endpoint, boot: &Value) {
+    fn rebind(&mut self, control: Control, endpoint: Endpoint, connection_token: String, boot: &Value) {
         self.control = control;
         self.endpoint = endpoint;
+        self.connection_token = connection_token;
         self.connection += 1;
         // Streams belong to the old connection; remember which blocks had
         // one, so background tabs keep streaming (and notifying) after a
@@ -1011,7 +1060,106 @@ impl State {
     }
 }
 
+pub(super) const TARGET_LOST: &str = "The original terminal is no longer connected or available.";
+pub(super) const FOCUS_UNVERIFIED: &str = "Could not verify terminal focus. Use Paste from the intended pane’s menu.";
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn connection_token(generation: u64, connection: u64) -> String {
+    format!("{generation}:{connection}")
+}
+
+fn matches_connection(generation: u64, connection: u64, token: &str) -> bool {
+    token == connection_token(generation, connection)
+}
+
+fn pinned_slot<'a>(slots: &'a [Slot], host: &str, session: &str, block: &str, connection: &str) -> Option<&'a Slot> {
+    slots.iter().find(|slot| slot.key == host).filter(|slot| {
+        slot.phase == "online" && slot.image_ready
+            && matches_connection(slot.generation, slot.connection, connection)
+            && slot.cache.as_ref().is_some_and(|cache| cache.has_terminal(session, block))
+    })
+}
+
+fn image_view_matches(view: &Value, block: &str, typed: bool) -> bool {
+    if !typed {
+        return State::terminal_blocks(view).iter().any(|b| b == block);
+    }
+    super::focused_block(view) == Some(block) && view["windows"].as_array().into_iter().flatten()
+        .find(|window| window["window_id"] == view["active_window_id"])
+        .is_some_and(|window| window["layers"].as_array().into_iter().flatten()
+            .flat_map(|layer| layer["blocks"].as_array().into_iter().flatten())
+            .any(|pane| pane["block_id"].as_str() == Some(block) && pane["creator_name"] == super::TERMINAL))
+}
+
+fn focused_image_revision(view: &Value, session: &str, block: &str) -> Option<u64> {
+    if view["session_id"].as_str() != Some(session) || !image_view_matches(view, block, true) { return None; }
+    view["revision"].as_u64()
+}
+
 impl Hub {
+    fn image_status(&self, token: &str, state: &str, message: &str) {
+        let (token, state, message) = (QString::from(token), QString::from(state), QString::from(message));
+        let _ = self.qt.queue(move |ws| ws.image_paste_status(token, state, message));
+    }
+
+    fn invalidate_image_target(&mut self) {
+        if let Some(image) = &mut self.image && image.live.is_some() {
+            let t = &image.target;
+            if pinned_slot(&self.slots, &t.host, &t.session, &t.block, &t.connection)
+                .and_then(|s| s.control.as_ref()).is_none_or(Control::is_closed) {
+                image.live = None;
+            }
+        }
+    }
+
+    fn upload_image(&mut self, token: String, target: PasteTarget, focus: Option<u64>, name: String, data: QByteArray) {
+        use rex_client::UploadError::{Known, Uncertain};
+        if self.image.is_some() {
+            self.image_status(&token, "error", "Another image paste is in progress.");
+            return;
+        }
+        let Some(slot) = pinned_slot(&self.slots, &target.host, &target.session, &target.block, &target.connection)
+            .filter(|s| focus.is_none() || s.key == self.active) else {
+            self.image_status(&token, "error", TARGET_LOST);
+            return;
+        };
+        let (Some(control), Some(endpoint)) = (slot.control.clone().filter(|c| !c.is_closed()), slot.endpoint.clone()) else {
+            self.image_status(&token, "error", TARGET_LOST);
+            return;
+        };
+        let session = target.session.clone();
+        let block = target.block.clone();
+        let fence = focus.map(|revision| {
+            let (done, wait) = oneshot::channel();
+            slot.send(HostCmd::VerifyImageFocus { connection: slot.connection, session: session.clone(), block: block.clone(), revision, done });
+            wait
+        });
+        let (mut live, receiver) = oneshot::channel();
+        self.image_status(&token, "uploading", "Uploading image to the terminal.");
+        self.image = Some(ImagePaste { target, token, live: Some(receiver) });
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                if let Some(wait) = fence && !matches!(tokio::time::timeout(VERIFY_TIMEOUT, wait).await, Ok(Ok(()))) {
+                    return Err(Known(FOCUS_UNVERIFIED));
+                }
+                if live.is_closed() || control.is_closed() { return Err(Known(TARGET_LOST)); }
+                let view = control.clone().with_timeout(VERIFY_TIMEOUT).call("session.view", json!({"session_id": session})).await
+                    .map_err(|_| Known(TARGET_LOST))?;
+                if live.is_closed() || control.is_closed() || view["session_id"] != session || !image_view_matches(&view, &block, false) {
+                    return Err(Known(TARGET_LOST));
+                }
+                if focus.is_some() && focused_image_revision(&view, &session, &block) != focus { return Err(Known(FOCUS_UNVERIFIED)); }
+                tokio::select! {
+                    biased;
+                    _ = live.closed() => Err(Uncertain(TARGET_LOST)),
+                    result = rex_client::upload_terminal(&control, &endpoint, &session, &block, &name, data.as_slice()) => result,
+                }
+            }.await;
+            let _ = tx.send(HostMsg::ImageFinished(result));
+        });
+    }
+
     fn add_slot(&mut self, key: String, record: Value, label: String, endpoints: Vec<String>) {
         self.add_slot_with_launch(key, record, label, endpoints, None);
     }
@@ -1040,6 +1188,7 @@ impl Hub {
             hub: self.tx.clone(),
             me: inbox.clone(),
             state: None,
+            connection: 0,
             theme: self.theme.clone(),
             token: 0,
             decided: None,
@@ -1066,6 +1215,8 @@ impl Hub {
             control: None,
             cache: None,
             generation,
+            connection: 0,
+            image_ready: false,
             token: 0,
             wake,
             inbox,
@@ -1183,6 +1334,7 @@ impl Hub {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
+            Command::UploadImage { token, target, focus_revision, name, data } => self.upload_image(token, target, focus_revision, name, data),
             Command::Request(id, method, params) => {
                 let host = self.host_for(&params);
                 self.request(id, &host, method, params);
@@ -1246,6 +1398,8 @@ impl Hub {
             Command::Action(name, args) => self.action(&name, args),
             Command::Engaged => self.user_switched = true,
             Command::Flush(done) => {
+                // Shutdown drains terminal input, not uploads. Rex may already have committed.
+                if let Some(image) = &mut self.image { image.live = None; }
                 for slot in &self.slots {
                     slot.send(HostCmd::Flush(done.clone()));
                 }
@@ -1422,6 +1576,7 @@ impl Hub {
                 }
                 if let Some(slot) = self.slot_mut(&key) {
                     slot.control = None;
+                    slot.image_ready = false;
                     // Lost before it heard it was parked; it's idle now.
                     if !slot.parked() {
                         slot.phase = "reconnecting";
@@ -1481,6 +1636,16 @@ impl Hub {
                     (QString::from(&key), QString::from(&url), QString::from(&original), QString::from(&error));
                 let _ = self.qt.queue(move |ws| ws.link_ready(key, url, original, forwarded, error));
             }
+            HostMsg::ImageFinished(result) => {
+                self.invalidate_image_target();
+                let Some(image) = self.image.take() else { return };
+                let (state, message) = match result {
+                    Ok(()) if image.live.is_some() => ("success", "Image uploaded to the terminal."),
+                    Err(rex_client::UploadError::Known(message)) => ("error", message),
+                    _ => ("uncertain", "May already be pasted. Check the terminal before retrying."),
+                };
+                self.image_status(&image.token, state, message);
+            }
         }
     }
 
@@ -1495,6 +1660,8 @@ impl Hub {
         let Some(slot) = self.slot_mut(key) else { return };
         let old_host_id = slot.status["host_id"].clone();
         slot.status = status;
+        slot.connection = slot.connection.checked_add(1).expect("connection generation exhausted");
+        slot.image_ready = false;
         slot.missing = false;
         slot.error.clear();
         slot.endpoint = Some(endpoint);
@@ -1506,6 +1673,7 @@ impl Hub {
             slot.cache = None;
             slot.control = None;
             slot.send(HostCmd::Park);
+            self.dirty.view = true;
             self.dirty.blocks = true;
             self.publish_hosts();
             self.publish_sessions();
@@ -1552,6 +1720,7 @@ impl Hub {
         // Shows and hides it hasn't caught up with yet make its idea of what's
         // shown stale; the rest still holds.
         let fresh = update.token == slot.token;
+        let connection = (slot.generation, slot.connection);
         let Some(cache) = slot.cache.as_mut() else { return };
         let mut dirty = Dirty::default();
         let was_current = cache.current.clone();
@@ -1569,6 +1738,8 @@ impl Hub {
             cache.current = update.current;
             if let Some(view) = update.view {
                 cache.view = view;
+                cache.view_session = cache.current.clone();
+                cache.view_connection = Some(connection);
                 dirty.view = key == active;
             }
             if cache.current != was_current && key == active {
@@ -1582,6 +1753,9 @@ impl Hub {
         self.dirty.sessions |= dirty.sessions;
 
         if update.ready {
+            if let Some(slot) = self.slot_mut(key) {
+                slot.image_ready = true;
+            }
             self.after_ready(key);
         } else if fresh && key == active && !was_current.is_empty() && now_current.is_empty() {
             self.ensure_shown();
@@ -1688,6 +1862,10 @@ impl Hub {
         let Some(pos) = self.slots.iter().position(|s| s.key == key) else { return };
         // Dropping the slot stops its task, which stops its streams.
         let slot = self.slots.remove(pos);
+        // A saved upload must not keep this removed connection usable.
+        if let Some(control) = &slot.control {
+            control.close();
+        }
         slot.forwards.close();
         // Free the host's emulators: every block it opened a stream for and
         // every block it published, unless another host lists the same
@@ -1753,30 +1931,39 @@ impl Hub {
         }
         self.published_status = status.clone();
         let label = self.slot(&self.active).map(|s| s.label.clone()).unwrap_or_default();
-        let (status, label, key) = (QString::from(&status), QString::from(&label), QString::from(&self.active));
+        let (status, label) = (QString::from(&status), QString::from(&label));
         let _ = self.qt.queue(move |mut ws| {
             ws.as_mut().set_host_label(label);
-            ws.as_mut().set_host_key(key);
             ws.set_status(status);
         });
     }
 
     fn publish_view(&mut self) {
         let active = self.active.clone();
-        let (view, session) = self
+        let (view, session, connection) = self
             .slot(&active)
             .and_then(|s| s.cache.as_ref())
-            .filter(|c| !c.current.is_empty() && !c.view.is_empty())
-            .map(|c| (c.view.clone(), c.current.clone()))
-            .unwrap_or_else(|| ("null".into(), String::new()));
+            .and_then(Cache::displayed_view)
+            .map(|(view, session, connection)| (view.to_string(), session.to_string(), connection))
+            .unwrap_or_else(|| ("null".into(), String::new(), String::new()));
         let label = self.slot(&active).map(|s| s.label.clone()).unwrap_or_default();
-        let (view, session, key, label) =
-            (QString::from(&view), QString::from(&session), QString::from(&active), QString::from(&label));
+        let (view, session, key, connection, label) = (QString::from(&view), QString::from(&session),
+            QString::from(&active), QString::from(&connection), QString::from(&label));
         let _ = self.qt.queue(move |mut ws| {
-            ws.as_mut().set_host_key(key);
-            ws.as_mut().set_host_label(label);
-            ws.as_mut().set_session_id(session);
-            ws.set_view_json(view);
+            // Set the whole snapshot before any QML change handler can observe it.
+            let mut rust = ws.as_mut().rust_mut();
+            let changed = (rust.host_key != key, rust.host_connection != connection,
+                rust.session_id != session, rust.view_json != view, rust.host_label != label);
+            rust.host_key = key;
+            rust.host_connection = connection;
+            rust.session_id = session;
+            rust.view_json = view;
+            rust.host_label = label;
+            if changed.0 { ws.as_mut().host_key_changed(); }
+            if changed.1 { ws.as_mut().host_connection_changed(); }
+            if changed.2 { ws.as_mut().session_id_changed(); }
+            if changed.3 { ws.as_mut().view_json_changed(); }
+            if changed.4 { ws.as_mut().host_label_changed(); }
         });
     }
 
@@ -1809,13 +1996,8 @@ impl Hub {
                 sessions.push(s);
             }
         }
-        let session = self.current_of(&self.active.clone());
         let sessions = QString::from(&Value::Array(sessions).to_string());
-        let session = QString::from(&session);
-        let _ = self.qt.queue(move |mut ws| {
-            ws.as_mut().set_session_id(session);
-            ws.set_sessions_json(sessions);
-        });
+        let _ = self.qt.queue(move |ws| ws.set_sessions_json(sessions));
     }
 
     fn publish_hosts(&mut self) {
@@ -1843,5 +2025,106 @@ impl Hub {
             .collect();
         let hosts = QString::from(&Value::Array(hosts).to_string());
         let _ = self.qt.queue(move |ws| ws.set_hosts_json(hosts));
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use super::super::TERMINAL;
+
+    #[test]
+    fn switching_sessions_hides_the_old_view_until_the_new_one_arrives() {
+        let mut cache = Cache {
+            current: "session".into(), view_session: "session".into(), view: "{}".into(),
+            view_connection: Some((7, 3)), ..Cache::default()
+        };
+        assert!(cache.displayed_view().is_some());
+        cache.current = "other-session".into();
+        assert!(cache.displayed_view().is_none());
+    }
+
+    fn paste_test_slot(key: &str, generation: u64) -> Slot {
+        let mut cache = Cache::default();
+        cache.attached.insert("session".into());
+        cache.blocks.insert("block".into(), json!({}));
+        cache.sessions.push(json!({"session_id": "session", "windows": [{"block_ids": ["block"]}]}));
+        let (inbox, _) = mpsc::unbounded_channel();
+        Slot {
+            key: key.into(), record: Value::Null, label: key.into(), endpoints: Vec::new(), phase: "online",
+            missing: false, error: String::new(), status: Value::Null, endpoint: None, control: None,
+            cache: Some(cache), opened: SharedOpened::default(), forwards: Forwards::default(), generation,
+            connection: 1, image_ready: true, token: 0, wake: Arc::new(Notify::new()), inbox,
+            task: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_image_routes_only_to_original_host_with_reused_ids() {
+        let mut slots = vec![paste_test_slot("host-b", 8), paste_test_slot("host-a", 7)];
+        let token = connection_token(7, 1);
+        let target = || pinned_slot(&slots, "host-a", "session", "block", &token).map(|s| s.key.as_str());
+        // The first/shown host has identical IDs, but never wins the lookup.
+        assert_eq!(target(), Some("host-a"));
+        assert!(pinned_slot(&slots, "missing", "session", "block", &token).is_none());
+        assert!(pinned_slot(&slots, "host-a", "other", "block", &token).is_none());
+        assert!(pinned_slot(&slots, "host-a", "session", "other", &token).is_none());
+        slots.swap(0, 1);
+        assert_eq!(pinned_slot(&slots, "host-a", "session", "block", &token).unwrap().key, "host-a");
+        slots[0].connection += 1;
+        assert!(pinned_slot(&slots, "host-a", "session", "block", &token).is_none());
+        slots[0].connection = 1;
+        slots[0].generation += 1; // same host key and IDs after a slot is replaced
+        assert!(pinned_slot(&slots, "host-a", "session", "block", &token).is_none());
+    }
+
+    #[test]
+    fn typed_image_requires_the_active_window_focus_but_explicit_paste_does_not() {
+        let mut view = json!({"session_id": "s", "revision": 7, "active_window_id": "first", "windows": [
+            {"window_id": "first", "focused_block_id": "a", "layers": [{"blocks": [
+                {"block_id": "a", "creator_name": TERMINAL},
+                {"block_id": "b", "creator_name": TERMINAL}]}]},
+            {"window_id": "second", "focused_block_id": "b", "layers": [{"blocks": [
+                {"block_id": "c", "creator_name": TERMINAL}]}]}
+        ]});
+        let captured = focused_image_revision(&view, "s", "a").unwrap();
+        assert_eq!(captured, 7);
+        assert_eq!(focused_image_revision(&view, "other", "a"), None);
+        assert_eq!(focused_image_revision(&view, "s", "b"), None);
+        assert!(image_view_matches(&view, "a", true));
+        assert!(!image_view_matches(&view, "b", true));
+        assert!(image_view_matches(&view, "b", false));
+        assert!(!image_view_matches(&view, "missing", false));
+        view["active_window_id"] = json!("second");
+        assert!(!image_view_matches(&view, "b", true)); // Malformed focus names a pane in another window.
+        assert!(!image_view_matches(&view, "a", true));
+        assert!(image_view_matches(&view, "a", false));
+        view["active_window_id"] = Value::Null;
+        assert!(!image_view_matches(&view, "a", true));
+        view["active_window_id"] = json!("first"); // Focus is back, but this isn't the admission view.
+        view["revision"] = json!(9);
+        assert_ne!(focused_image_revision(&view, "s", "a"), Some(captured));
+        view["revision"] = Value::Null;
+        assert_eq!(focused_image_revision(&view, "s", "a"), None);
+    }
+
+    #[test]
+    fn target_must_be_a_known_block_in_the_exact_attached_session() {
+        let mut cache = Cache::default();
+        cache.attached.extend(["session-a".into(), "session-b".into()]);
+        cache.blocks.insert("pane-a".into(), json!({}));
+        cache.blocks.insert("pane-b".into(), json!({}));
+        cache.sessions = vec![
+            json!({"session_id": "session-a", "windows": [{"block_ids": ["pane-a"]}]}),
+            json!({"session_id": "session-b", "windows": [{"block_ids": ["pane-b"]}]}),
+        ];
+        assert!(cache.has_terminal("session-a", "pane-a"));
+        assert!(!cache.has_terminal("session-a", "pane-b"));
+        assert!(!cache.has_terminal("session-b", "pane-a"));
+        assert!(!cache.has_terminal("missing", "pane-a"));
+        cache.blocks.remove("pane-a");
+        assert!(!cache.has_terminal("session-a", "pane-a"));
+        cache.attached.remove("session-b");
+        assert!(!cache.has_terminal("session-b", "pane-b"));
     }
 }

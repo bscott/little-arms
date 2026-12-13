@@ -416,8 +416,24 @@ Window {
         target: Workspace
         // Not a fallback shown while the remembered session's host is still
         // coming up: only once the user uses what's shown.
-        function onSessionIdChanged() { if (Workspace.sessionId && Nav.engaged) Prefs.lastSessionId = Workspace.sessionId; }
+        function onSessionIdChanged() {
+            root.checkImageTarget();
+            if (Workspace.sessionId && Nav.engaged) Prefs.lastSessionId = Workspace.sessionId;
+        }
+        function onHostKeyChanged() { root.checkImageTarget(); }
+        function onHostConnectionChanged() { root.checkImageTarget(); }
         function onPerformRequested(hostKey, json) { root.performFor(hostKey, json); }
+        function onImagePasteStatus(token, state, message) {
+            if (!token || token !== root.imagePasteToken || root.pendingImageTarget) return;
+            if (state === "uploading") {
+                linkNotice.progress(message);
+            } else {
+                root.imagePasteToken = "";
+                if (state === "success") linkNotice.imageResult(false, message);
+                else if (state === "uncertain") linkNotice.uncertain(message);
+                else linkNotice.imageResult(true, message);
+            }
+        }
         // A program copied (OSC 52). It reaches the clipboard only while
         // you're in that pane: the window active, nothing over the panes,
         // and the pane still the focused one when the copy arrives.
@@ -478,7 +494,10 @@ Window {
         if (r.session_id && !args.session_id) args.session_id = r.session_id;
         if (r.block_id && !args.block_id) args.block_id = r.block_id;
         let error = null;
-        if (name === "session.select") {
+        if (name === "pane.paste") {
+            const refusal = pasteConfirm.open ? "A paste is awaiting a decision." : run(name, args, { host: hostKey, session: args.session_id });
+            if (refusal) error = { code: "refused", message: refusal };
+        } else if (name === "session.select") {
             // The target the arguments name wins over the request's own
             // session (`-s`); by id anywhere, by label on the asking host first.
             const given = r.args || {};
@@ -490,14 +509,14 @@ Window {
             else error = { code: "not_found", message: "No session " + want };
         } else if (Schema.rowForAction(name) && args.value !== undefined) {
             // A setting with a value to set: set it.
-            run(name, args);
+            run(name, args, true);
         } else if (Actions.list.some(a => a.name === name && a.page)) {
             // One that opens a palette page (Connect to Host…) opens it.
             commandPalette.show(Actions.list.find(a => a.name === name).page, args.session_id || "");
         } else if (Actions.list.some(a => a.name === name) || Schema.rowForAction(name)) {
             // A new session is made on the host that asked, unless it names one.
             if (name === "session.new" && !args.host) args.host = hostKey;
-            run(name, args);
+            run(name, args, true);
         } else {
             error = { code: "not_supported", message: "Little Arms has no action " + name };
         }
@@ -651,7 +670,125 @@ Window {
             if (Workspace.sessionId) Prefs.lastSessionId = Workspace.sessionId;
         }
     }
-    function run(name, args) {
+    property int imagePasteSerial: 0
+    property string imagePasteToken: ""
+    property bool imagePasteProbing: false
+    // Watch the gesture through the probe and native capture, never after dispatch.
+    property var pendingImageTarget: null
+    readonly property bool preparingImage: !!pendingImageTarget && imagePasteToken === pendingImageTarget.token
+    Timer {
+        interval: 90000
+        running: root.preparingImage
+        onTriggered: if (root.preparingImage) root.failImagePreparation("Clipboard image preparation timed out.");
+    }
+    function validPasteTarget(target) {
+        return target && (target.card || target.withoutCard) && Workspace.hostKey === target.address.host
+            && Workspace.sessionId === target.address.session && Workspace.hostConnection === target.address.connection
+            && panes.cardFor(target.address.block) === target.card;
+    }
+    function displayedPasteTarget(target) {
+        return validPasteTarget(target) && !!target.address.connection && !!target.displayed && target.card.displaysConnection(target.address.connection);
+    }
+    function pasteTargetLost() {
+        const message = "The original terminal is no longer available.";
+        linkNotice.imageResult(true, message);
+        return message;
+    }
+    function typedImageRevision(target) {
+        const view = root.view;
+        return view && view.session_id === target.address.session && panes.focusedBlockId === target.address.block
+            && Number.isSafeInteger(view.revision) && view.revision >= 0 ? String(view.revision) : "invalid";
+    }
+    function failImagePreparation(error) {
+        pendingImageTarget = null;
+        imagePasteToken = "";
+        if (error) linkNotice.imageResult(true, error);
+        else pasteTargetLost();
+    }
+    function checkImageTarget(removedCard) {
+        const target = pendingImageTarget;
+        if (!target || (removedCard && removedCard !== target.card)) return;
+        if (!removedCard && validPasteTarget(target)) return;
+        if (preparingImage) failImagePreparation();
+        else pendingImageTarget = null;
+    }
+    function finishImageCapture(token, name, bytes, error) {
+        const target = pendingImageTarget;
+        if (!target || token !== target.token || token !== imagePasteToken) return;
+        pendingImageTarget = null; // Consume once, even if validation or dispatch re-enters.
+        if (!displayedPasteTarget(target)) failImagePreparation();
+        else if (error) failImagePreparation(error);
+        else Workspace.uploadImage(token, JSON.stringify(target.address),
+                                   target.focusRevision, name, bytes);
+    }
+    function pasteText(target, text, typed, request) {
+        if (pasteConfirm.open) return "A paste is awaiting a decision.";
+        if (!text) return;
+        // Reading either clipboard can dispatch a host switch or replace the card.
+        if (!validPasteTarget(target)) return pasteTargetLost();
+        if (target.card) {
+            if (request && (request.host !== target.address.host || (request.session && request.session !== target.address.session)))
+                return pasteTargetLost();
+            target.card.paste(text, typed, target);
+            return;
+        }
+        if (request) {
+            // pasteTyped routes by block ID. Don't hand it an unknown or ambiguous off-screen block.
+            const block = target.address.block;
+            const owners = sessions.filter(s => (s.windows || []).some(w =>
+                w.focused_block_id === block || (w.block_ids || []).includes(block)));
+            const owner = owners.length === 1 && owners[0];
+            if (!owner || !owner.host_online || owner.host !== request.host || (request.session && owner.session_id !== request.session))
+                return pasteTargetLost();
+        }
+        // Without a visible card we can't check bracketed paste or ask for confirmation.
+        if (/[\r\n]/.test(text) || text.includes("\x1b[201~")) {
+            const message = "Make the target pane visible before pasting text that may run commands.";
+            linkNotice.failure(message, "Paste blocked");
+            return message;
+        }
+        const error = panes.pasteSizeError(text);
+        if (error) { panes.refusePaste(error); return error; }
+        if (typed) Workspace.pasteTyped(target.address.block, text);
+        else Workspace.paste(target.address.block, text);
+    }
+    function pasteClipboard(target, typed) {
+        if (!target || pasteConfirm.open) return;
+        if (!validPasteTarget(target)) { pasteTargetLost(); return; }
+        const token = String(Date.now()) + ":" + (++imagePasteSerial);
+        const previous = imagePasteToken, probing = imagePasteProbing;
+        const busy = !!previous || probing || !!pendingImageTarget;
+        // The clipboard provider can run handlers and deliver a newer view before returning.
+        const capture = Object.freeze(Object.assign({}, target, {token, focusRevision: typed ? typedImageRevision(target) : ""}));
+        const allow = !busy && !!capture.address.host && !!capture.address.session && displayedPasteTarget(capture);
+        let image;
+        imagePasteProbing = true;
+        if (allow) pendingImageTarget = capture;
+        try {
+            image = clipboardImage.prepareClipboardImage(token, allow);
+        } finally {
+            imagePasteProbing = probing;
+            if (!image && pendingImageTarget === capture) pendingImageTarget = null;
+        }
+        if (image) {
+            if (busy || imagePasteToken || pasteConfirm.open) {
+                if (previous && imagePasteToken === previous) linkNotice.progress("Another image paste is in progress.");
+            } else if (!displayedPasteTarget(capture) || pendingImageTarget !== capture) {
+                pasteTargetLost();
+            } else {
+                imagePasteToken = token;
+                linkNotice.progress("Preparing clipboard image.");
+                return;
+            }
+            if (pendingImageTarget === capture) pendingImageTarget = null;
+            return;
+        }
+        if (pasteConfirm.open) return;
+        if (!validPasteTarget(target)) { pasteTargetLost(); return; }
+        pasteText(target, clipboardProbe.clipboardText(), typed);
+    }
+
+    function run(name, args, remote) {
         Nav.engaged = true;
         if (name !== "client.sidebar.activity.toggle"
             && name !== "client.sidebar.activity.by_session"
@@ -717,8 +854,11 @@ Window {
         }
         case "pane.paste": {
             const block = (args && args.block_id) || root.keyboardBlockId || panes.focusedBlockId;
-            const text = clipboardProbe.clipboardText();
-            if (block && text) panes.paste(block, text, true);
+            if (pasteConfirm.open) return "A paste is awaiting a decision.";
+            if (!block) return remote ? pasteTargetLost() : undefined;
+            const target = panes.pasteTarget(block, !remote);
+            if (remote) return pasteText(target, clipboardProbe.clipboardText(), true, remote);
+            pasteClipboard(target, true);
             return;
         }
         case "pane.copy_id": {
@@ -979,14 +1119,20 @@ Window {
 
     PaneArea {
         id: panes
+        onCardRemoved: card => root.checkImageTarget(card)
         onFocusedBlockIdChanged: Qt.callLater(root.recordNavFocus)
         // Only while the pane it was approved for is still there.
-        confirmPaste: (text, go, blockId, reason) => pasteConfirm.ask(text, key => {
-            // The held key's repeats go nowhere, pasted or not.
-            if (key) clipboardProbe.swallowHeldKey(key, 0);
-            if (panes.cardFor(blockId)) go(key);
-        }, reason)
+        confirmPaste: (text, go, target, reason) => {
+            if (pasteConfirm.open) return;
+            if (!root.validPasteTarget(target)) { root.pasteTargetLost(); return; }
+            pasteConfirm.ask(text, key => {
+                if (key) clipboardProbe.swallowHeldKey(key, 0);
+                if (root.validPasteTarget(target)) go();
+                else root.pasteTargetLost();
+            }, reason);
+        }
         refusePaste: message => linkNotice.failure(message, "Too big to paste")
+        pasteClipboard: target => root.pasteClipboard(target, false)
         readonly property real sideInset: root.sidebarTakesSpace ? sidebar.width : Style.gap
         x: root.sidebarTakesSpace && root.layoutMode === "left" ? sidebar.width : Style.gap
         y: root.barTakesSpace && !root.barAtBottom ? topBar.height : Style.gap
@@ -1197,10 +1343,14 @@ Window {
     LinkNotice {
         id: linkNotice
         readonly property string pos: Prefs.notificationPosition || "bottom-right"
-        maxWidth: panes.width - 32
-        x: pos.indexOf("left") >= 0 ? panes.x + 14
-         : pos.indexOf("right") >= 0 ? panes.x + panes.width - width - 14
-         : panes.x + (panes.width - width) / 2
+        // Keep detailed image results readable even when the pane area is tiny.
+        readonly property bool spanWindow: detailed && panes.width < 182
+        readonly property real areaX: spanWindow ? 0 : panes.x
+        readonly property real areaWidth: spanWindow ? root.width : panes.width
+        maxWidth: areaWidth - 32
+        x: pos.indexOf("left") >= 0 ? areaX + 14
+         : pos.indexOf("right") >= 0 ? areaX + areaWidth - width - 14
+         : areaX + (areaWidth - width) / 2
         y: pos.indexOf("top") >= 0 ? panes.y + 14 : panes.y + panes.height - height - 14
         z: 5
     }
@@ -1549,9 +1699,8 @@ Window {
         autoRepeat: false
         enabled: !root.shortcutsOff && root.terminalFocused && !root.chordClaimed("Shift+Insert")
         onActivated: {
-            const block = root.keyboardBlockId;
-            const text = clipboardProbe.primaryText();
-            if (block && text) panes.paste(block, text, true);
+            const target = panes.pasteTarget(root.keyboardBlockId, false);
+            if (target) root.pasteText(target, clipboardProbe.primaryText(), true);
         }
     }
     Repeater {
@@ -1589,5 +1738,12 @@ Window {
     }
 
     // Clipboard access lives on TerminalItem; an invisible one serves the window.
-    TerminalItem { id: clipboardProbe; visible: false; width: 0; height: 0 }
+    TerminalItem {
+        id: clipboardProbe
+        visible: false; width: 0; height: 0
+    }
+    ClipboardImage {
+        id: clipboardImage
+        onClipboardImageReady: (token, name, bytes, error) => root.finishImageCapture(token, name, bytes, error)
+    }
 }

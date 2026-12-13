@@ -43,7 +43,7 @@ public:
     // Network thread.
     // `generation` rises with each stream. `begin` ignores one older than the
     // current stream's; `feed` and `ended` ignore any but the current one.
-    void begin(uint64_t generation, uint64_t nonce);
+    void begin(uint64_t generation, uint64_t nonce, const QString &connectionToken);
     void feed(uint64_t generation, const uint8_t *data, size_t len);
     void ended(uint64_t generation);
 
@@ -51,6 +51,7 @@ public:
     void attach(QObject *item);
     void detach(QObject *item);
     void notified() { m_notifyPending = false; }
+    bool hasSnapshotFor(const QString &connectionToken, uint64_t renderedSerial) const;
 
     mutable std::mutex mutex;
     // Null until the first snapshot decodes. After a reconnect the old screen
@@ -75,6 +76,8 @@ private:
 
     uint64_t m_nonce = 0;
     uint64_t m_generation = 0;
+    QString m_connectionToken;
+    uint64_t m_snapshotGeneration = 0; // stamped only on successful snapshot installation
     QByteArray m_nonceText;
     QByteArray m_snapshot; // bytes collected until the snapshot decodes
     bool m_awaitingSnapshot = true;
@@ -86,7 +89,7 @@ private:
 };
 
 // Called from Rust (the data stream tasks).
-void la_terminal_begin(rust::Str blockId, uint64_t generation, uint64_t nonce);
+void la_terminal_begin(rust::Str blockId, uint64_t generation, uint64_t nonce, rust::Str connectionToken);
 void la_terminal_feed(rust::Str blockId, uint64_t generation, rust::Slice<const uint8_t> bytes);
 void la_terminal_ended(rust::Str blockId, uint64_t generation);
 // The block is gone: forget its emulator. Panes still showing it keep their

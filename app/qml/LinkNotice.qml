@@ -11,7 +11,11 @@ Rectangle {
     property string shortMessage: ""
     property string link: ""
     property bool failed: false
+    property string noticeIcon: "link"
+    property bool detailed: false
     property bool shown: false
+    Accessible.role: Accessible.StaticText
+    Accessible.name: message
 
     // host:port of a URL: past the scheme and any user, up to the path,
     // query or fragment, with the scheme's port when the URL leaves it out.
@@ -28,8 +32,28 @@ Rectangle {
         show(false, "Forwarding " + authority(original) + " from " + hostLabel, "Forwarded", url);
     }
     function failure(text, short) { show(true, text, short || "Can't open", ""); }
+    function progress(text) {
+        show(false, text, "Uploading", "");
+        noticeIcon = "upload";
+        detailed = true;
+        Accessible.announce(text);
+        hideTimer.stop();
+    }
+    function imageResult(isError, text) {
+        show(isError, text, isError ? "Image paste failed" : "Image pasted", "");
+        detailed = true;
+        Accessible.announce(text);
+    }
+    function uncertain(text) {
+        show(true, text, "Check terminal", "");
+        detailed = true;
+        Accessible.announce(text);
+        hideTimer.stop();
+    }
     function show(isError, text, short, url) {
         failed = isError;
+        detailed = false;
+        noticeIcon = isError ? "circle-alert" : "link";
         message = text;
         shortMessage = short;
         link = url;
@@ -42,17 +66,17 @@ Rectangle {
     property real maxWidth: 400
     // Too narrow for the Copy Link label: an icon does instead.
     readonly property bool compact: maxWidth < 300
-    width: Math.max(0, Math.min(row.implicitWidth + 28, maxWidth))
+    width: Math.max(0, detailed ? Math.min(label.implicitWidth + 28 + (lead.visible ? 22 : 0) + close.width + 8, maxWidth, 400)
+                                : Math.min(row.implicitWidth + 28, maxWidth))
     clip: true
-    height: 34
+    height: detailed ? Math.max(34, label.implicitHeight + 18) : 34
     radius: Style.capsule(34)
     color: Style.t.container
     border.width: 1
     border.color: Style.t.popoverBorder
     opacity: shown ? 1 : 0
-    // A pane too narrow for even the buttons skips the notice; the link
-    // still opened.
-    visible: opacity > 0.01 && maxWidth >= 150
+    // Link notices may be skipped in a tiny pane; image results need the full message.
+    visible: opacity > 0.01 && (detailed || maxWidth >= 150)
     Behavior on opacity { NumberAnimation { duration: Style.ms(160) } }
 
     Timer {
@@ -76,18 +100,20 @@ Rectangle {
             id: lead
             visible: !notice.compact
             anchors.verticalCenter: parent.verticalCenter
-            name: notice.failed ? "circle-alert" : "link"
+            name: notice.noticeIcon
             size: 14
             color: notice.failed ? Style.t.dangerText : Style.t.textSecondary
         }
         Text {
+            id: label
             anchors.verticalCenter: parent.verticalCenter
             // Whatever the icon, buttons and gaps leave of the widest it may be.
-            width: Math.max(0, Math.min(implicitWidth,
-                   notice.maxWidth - 28 - (lead.visible ? 22 : 0) - (copy.visible ? copy.width + 8 : 0) - close.width - 8))
-            text: notice.compact ? notice.shortMessage : notice.message
+            width: Math.max(0, notice.detailed ? notice.width - 28 - (lead.visible ? 22 : 0) - close.width - 8
+                   : Math.min(implicitWidth, notice.maxWidth - 28 - (lead.visible ? 22 : 0) - (copy.visible ? copy.width + 8 : 0) - close.width - 8))
+            text: notice.compact && !notice.detailed ? notice.shortMessage : notice.message
             textFormat: Text.PlainText
-            elide: Text.ElideRight
+            wrapMode: notice.detailed ? Text.Wrap : Text.NoWrap
+            elide: notice.detailed ? Text.ElideNone : Text.ElideRight
             color: notice.compact && notice.failed ? Style.t.dangerText : Style.t.text
             font.family: Style.uiFont
             font.pixelSize: 12

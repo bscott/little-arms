@@ -81,50 +81,28 @@ Item {
     // Asked before a paste that could run commands: line breaks into a
     // program that hasn't asked for bracketed paste (each line would run),
     // or text that ends a bracketed paste early. As Ghostty does.
-    property var confirmPaste: (text, go, blockId, reason) => go()
+    property var confirmPaste: (text, go, target, reason) => {}
     property var refusePaste: message => {}
-    // Rex reads a request of up to 1 MiB; a bigger one drops the connection.
-    // This is the paste's size as it goes out, JSON-escaped, with room left
-    // for the rest of the request.
-    readonly property int maxPasteBytes: 1000000
-    function jsonLength(s) {
-        let n = 0;
-        for (let i = 0; i < s.length; i++) {
-            const c = s.charCodeAt(i);
-            if (c === 0x22 || c === 0x5c || c === 0x08 || c === 0x0c || c === 0x0a || c === 0x0d || c === 0x09) n += 2;
-            else if (c < 0x20) n += 6;
-            else if (c < 0x80) n += 1;
-            else if (c < 0x800) n += 2;
-            else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; }
-            else n += 3;
-        }
-        return n;
-    }
+    property var pasteClipboard: target => {}
+    required property var pasteSizeError
+    required property var pasteTarget
     function swallowHeldKey(key) { term.swallowHeldKey(key); }
-    function paste(text, typed) {
+    function displaysConnection(connection) { return term.displaysConnection(connection); }
+    function paste(text, typed, target) {
         if (!text) return;
         Nav.engaged = true;
-        const bytes = jsonLength(text);
-        if (bytes > maxPasteBytes) {
-            refusePaste("Too big to paste: " + Math.round(bytes / 1024) + " KB as sent (up to " + Math.floor(maxPasteBytes / 1024) + " KB)");
-            return;
-        }
+        const error = pasteSizeError(text);
+        if (error) { refusePaste(error); return; }
         const bracketed = term.bracketedPaste();
         const risky = bracketed ? text.indexOf("\x1b[201~") >= 0 : /[\r\n]/.test(text);
-        if (risky) {
-            // Approved for this pane, so it goes to this pane, wherever
-            // Rex's focus has moved while the question was up.
-            confirmPaste(text, key => {
-                if (key) term.swallowHeldKey(key);
-                term.userInput();
-                Workspace.paste(card.blockId, text);
-            }, card.blockId,
-                         bracketed ? "marker" : "lines");
-            return;
-        }
-        term.userInput();
-        if (typed) Workspace.pasteTyped(card.blockId, text);
-        else Workspace.paste(card.blockId, text);
+        const send = () => {
+            term.userInput();
+            if (typed && !risky) Workspace.pasteTyped(card.blockId, text);
+            else Workspace.paste(card.blockId, text);
+        };
+        // A confirmation approves this pane, not whichever one Rex focuses next.
+        if (risky) confirmPaste(text, send, target || pasteTarget(false), bracketed ? "marker" : "lines");
+        else send();
     }
     // Asked before a split from this pane's own buttons and menu; the pane
     // area answers whether the split leaves both halves usable.
@@ -474,11 +452,12 @@ Item {
         onActiveFocusChanged: if (activeFocus) card.focusArrived(card.blockId)
         onGridChanged: resizeTimer.restart()
         onContextMenuRequested: (x, y) => {
+            const target = card.pasteTarget(true);
             paneMenu.items = [
                 { title: "Copy", icon: "copy", shortcut: card.shortcutFor("pane.copy"), enabled: term.hasSelection(),
                   run: () => term.copySelection() },
                 { title: "Paste", icon: "clipboard-paste", shortcut: card.shortcutFor("pane.paste"),
-                  run: () => card.paste(term.clipboardText()) },
+                  run: () => card.pasteClipboard(target) },
                 { separator: true },
                 { title: "Split Right", icon: "columns-2", shortcut: card.shortcutFor("pane.split.right"), run: () => card.act("pane.split.right") },
                 { title: "Split Left", icon: "columns-2", shortcut: card.shortcutFor("pane.split.left"), run: () => card.act("pane.split.left") },

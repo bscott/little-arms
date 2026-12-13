@@ -110,7 +110,8 @@ fn main() {
         .qrc_resources(JS.iter().copied())
         .qrc_resources(glyphs.iter().map(String::as_str))
         .files(["src/integrations.rs", "src/platform.rs", "src/terminal_ffi.rs", "src/theme.rs", "src/workspace.rs"])
-        .cpp_files(["cpp/kitty_images.cpp", "cpp/link_detect.cpp", "cpp/notifier.cpp", "cpp/platform.cpp", "cpp/terminal_core.cpp", "cpp/terminal_item.cpp", "cpp/xkb_keymap.cpp"])
+        .cpp_files(["cpp/clipboard_image.cpp", "cpp/kitty_images.cpp", "cpp/link_detect.cpp", "cpp/notifier.cpp", "cpp/platform.cpp", "cpp/terminal_core.cpp", "cpp/terminal_item.cpp", "cpp/xkb_keymap.cpp"])
+        .cpp_file(CppFile::from("cpp/clipboard_image.h").moc_arguments(MocArguments::default().uri("LittleArms")))
         .cpp_file(CppFile::from("cpp/notifier.h").moc_arguments(MocArguments::default().uri("LittleArms")))
         .cpp_file(CppFile::from("cpp/terminal_item.h").moc_arguments(MocArguments::default().uri("LittleArms")))
         .include_dir("cpp");

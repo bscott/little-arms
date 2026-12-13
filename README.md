@@ -11,6 +11,7 @@ A native Linux desktop client for [Rex](https://www.superlogical.com/rex/docs/),
 
 - Native Wayland client for local and remote (`ssh://`, `http://`, `https://`, Tailscale) Rex servers
 - Terminal rendering backed by statically linked `libghostty-vt` (Kitty graphics, ligatures, cursor styles, OSC 52 clipboard, clickable links with automatic SSH port forwarding)
+- Paste a local screenshot or image file into a Rex terminal: the image is uploaded to that server and its path pasted into the pane
 - Tiled splits, multi-pane floating windows, pane zoom, drag-and-drop tabs/panes, and session/tab activity tracking
 - Automatic Omarchy theme sync plus built-in Rex themes and Ghostty/iTerm theme import
 - Command Palette, interactive Settings window, and customizable keyboard shortcuts
@@ -78,6 +79,8 @@ Dependencies:
   - **Debian / Ubuntu:** `qt6-base-dev qt6-declarative-dev qt6-wayland-dev libqt6svg6-dev libqt6shadertools6-dev pkg-config`
 - System libraries: `fontconfig`, `libnotify`, `libxkbcommon`, `wayland` (plus their `-dev`/`-devel` headers on Fedora/Debian/Ubuntu)
 - Zig 0.17+ (only required to build `libghostty-vt`)
+
+To paste WebP files, install the optional Qt 6 WebP runtime plugin: `qt6-imageformats` on Arch, `qt6-qtimageformats` on Fedora, or `qt6-image-formats-plugins` on Debian/Ubuntu.
 
 Clone the repo, build `libghostty-vt` once (downloaded from Ghostty's release archive and checked against pinned SHA-256 hashes), then build the app:
 
@@ -195,6 +198,20 @@ You can rebind or clear any shortcut in **Settings > Shortcuts** (`Ctrl+,`).
 | `Ctrl+Shift+V` | Paste Clipboard |
 | `Shift+Insert` | Paste Primary Selection |
 | `Shift+PgUp` / `Shift+PgDown` | Scroll Page Up / Down (primary screen) |
+
+#### Image paste
+
+Use **Ctrl+Shift+V** or the pane menu’s **Paste** on a local or remote Rex terminal:
+
+- **Copy a file:** When the file manager marks one local PNG, JPEG, GIF, or WebP as copied, Paste uploads the original, including metadata, without prompting. Cut works like Copy; the source file stays in place.
+- **Copy pixels:** A screenshot or editor crop uploads as PNG, even if it comes with a link to its source file rather than a file-manager copy marker.
+- **Copy a path:** Path text and bare, unmarked file links paste as text without opening the file. Non-image and multiple-file selections also paste as text when available. Primary selection and Remote Control stay text-only.
+
+Rex inserts the uploaded path once, without pressing Enter. If the shortcut can’t verify focus, use **Paste** from the intended pane’s menu. A coding agent needs access to the file on the Rex server and may need to be asked to read it.
+
+**Limits:** 16 MiB each for encoded input and upload, 128 MiB decoded, 16,384 pixels per side, and 33,554,432 pixels total. Qt can fetch a larger clipboard offer before these checks run. Slow clipboard or filesystem access can stall capture, and a stuck file read can delay shutdown.
+
+Use a trusted server and transport: the server may retain uploads, and Little Arms doesn’t verify that the data and control connections reach the same Rex instance. If the outcome is uncertain, check the pane before retrying; Little Arms won’t retry automatically.
 
 ### Leader Sequences (`Ctrl+Space`, then key)
 

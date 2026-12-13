@@ -10,7 +10,8 @@ options=('!debug' '!lto')
 depends=('qt6-base>=6.9' 'qt6-declarative>=6.9' 'qt6-wayland' 'qt6-svg' 'fontconfig' 'libnotify'
          'libxkbcommon' 'wayland' 'hicolor-icon-theme')
 optdepends=('rex: run a local Rex server'
-            'openssh: connect to remote hosts over SSH')
+            'openssh: connect to remote hosts over SSH'
+            'qt6-imageformats: paste WebP image files')
 makedepends=('cargo' 'pkgconf' 'qt6-shadertools')
 # libghostty-vt is built from Ghostty's own release and linked in statically,
 # so the package doesn't need Ghostty installed. Keep the version and hashes

@@ -29,6 +29,7 @@ Item {
     // Where a dragged pane is over the rest of the window, for tab targets.
     signal paneDragMoved(string blockId, point p)
     signal paneDragEnded()
+    signal cardRemoved(var card)
 
     readonly property real gap: Style.gap
     readonly property var activeWindow: {
@@ -132,8 +133,9 @@ Item {
     }
     // Asked before a risky paste, and told of one too big to send; Main
     // shows them.
-    property var confirmPaste: (text, go, blockId, reason) => go()
+    property var confirmPaste: (text, go, target, reason) => {}
     property var refusePaste: message => {}
+    property var pasteClipboard: target => {}
     property string resizingLayer: ""
     function resizeLayer(layerId, edges, ddx, ddy) {
         const cards = layerCards(layerId);
@@ -283,15 +285,30 @@ Item {
         }
     }
 
-    // Paste into a pane by its block, through the pane (live view, cursor).
-    // `typed`: from the keyboard, so into whichever pane Rex has focused
-    // once earlier moves land.
-    function paste(blockId, text, typed) {
-        for (let i = 0; i < repeater.count; ++i) {
-            const card = repeater.itemAt(i);
-            if (card && card.blockId === blockId) { card.paste(text, typed); return; }
+    function pasteTarget(blockId, forImage, sourceCard) {
+        if (!blockId) return null;
+        const card = sourceCard || cardFor(blockId);
+        const address = Object.freeze({ host: Workspace.hostKey, session: Workspace.sessionId,
+                                        block: blockId, connection: Workspace.hostConnection });
+        // A card lost during a clipboard read must not become a no-card fallback.
+        return { card, address, withoutCard: !card, displayed: forImage && card && card.displaysConnection(address.connection) };
+    }
+
+    // Rex reads up to 1 MiB. Count the JSON-escaped bytes with room for the envelope,
+    // including when a remote paste names a block that has no visible card.
+    readonly property int maxPasteBytes: 1000000
+    function pasteSizeError(s) {
+        let n = 0;
+        for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i);
+            if (c === 0x22 || c === 0x5c || c === 0x08 || c === 0x0c || c === 0x0a || c === 0x0d || c === 0x09) n += 2;
+            else if (c < 0x20) n += 6;
+            else if (c < 0x80) n += 1;
+            else if (c < 0x800) n += 2;
+            else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; }
+            else n += 3;
         }
-        if (text) typed ? Workspace.pasteTyped(blockId, text) : Workspace.paste(blockId, text);
+        return n > maxPasteBytes ? "Too big to paste: " + Math.round(n / 1024) + " KB as sent (up to " + Math.floor(maxPasteBytes / 1024) + " KB)" : "";
     }
 
     // A tiled pane's rect (window fractions) once another pane is taken out
@@ -856,6 +873,7 @@ Item {
     Repeater {
         id: repeater
         model: panes
+        onItemRemoved: (index, item) => area.cardRemoved(item)
         delegate: PaneCard {
             id: pane
             required property string blockId
@@ -957,8 +975,11 @@ Item {
             splitAllowed: name => area.splitRoom(blockId, name)
             requestFocus: (id, explicit) => area.requestFocus(id, explicit)
             focusArrived: id => area.focusArrived(id)
-            confirmPaste: (text, go, blockId, reason) => area.confirmPaste(text, go, blockId, reason)
+            pasteTarget: forImage => area.pasteTarget(pane.blockId, forImage, pane)
+            pasteSizeError: area.pasteSizeError
+            confirmPaste: area.confirmPaste
             refusePaste: message => area.refusePaste(message)
+            pasteClipboard: area.pasteClipboard
             onCellWChanged: area.reportArea()
             onCellHChanged: area.reportArea()
             canDock: area.canDock

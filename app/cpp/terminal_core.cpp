@@ -134,12 +134,27 @@ TerminalCore::~TerminalCore()
         ghostty_terminal_free(terminal);
 }
 
-void TerminalCore::begin(uint64_t generation, uint64_t nonce)
+bool TerminalCore::hasSnapshotFor(const QString &connectionToken, uint64_t renderedSerial) const
+{
+    {
+        std::lock_guard lock(mutex);
+        if (!terminal || childExited || terminalSerial != renderedSerial
+            || !m_snapshotGeneration || m_snapshotGeneration != m_generation
+            || connectionToken.isEmpty() || m_connectionToken != connectionToken)
+            return false;
+    }
+    // A view can retain a released core; don't take the registry lock under its mutex.
+    return find(m_blockId).get() == this;
+}
+
+void TerminalCore::begin(uint64_t generation, uint64_t nonce, const QString &connectionToken)
 {
     std::lock_guard lock(mutex);
     if (generation < m_generation)
         return;
     m_generation = generation;
+    m_connectionToken = connectionToken;
+    m_snapshotGeneration = 0;
     // Keep showing the current screen until the new snapshot decodes, so a
     // reconnect doesn't flash an empty pane.
     m_awaitingSnapshot = true;
@@ -228,6 +243,7 @@ void TerminalCore::tryDecodeSnapshot()
     if (terminal)
         ghostty_terminal_free(terminal);
     terminal = decoded;
+    m_snapshotGeneration = m_generation;
     ++terminalSerial;
     m_awaitingSnapshot = false;
     installCallbacks();
@@ -383,10 +399,10 @@ void TerminalCore::notify()
         m_notifyPending = false;
 }
 
-void la_terminal_begin(rust::Str blockId, uint64_t generation, uint64_t nonce)
+void la_terminal_begin(rust::Str blockId, uint64_t generation, uint64_t nonce, rust::Str connectionToken)
 {
     if (auto core = TerminalCore::forStream(toQString(blockId), generation))
-        core->begin(generation, nonce);
+        core->begin(generation, nonce, toQString(connectionToken));
 }
 
 void la_terminal_feed(rust::Str blockId, uint64_t generation, rust::Slice<const uint8_t> bytes)

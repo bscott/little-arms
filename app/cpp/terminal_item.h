@@ -72,6 +72,8 @@ public:
 
     QString blockId() const { return m_blockId; }
     void setBlockId(const QString &id);
+    // Image paste: compare the pinned Workspace.hostConnection, not the clipboard request token.
+    Q_INVOKABLE bool displaysConnection(const QString &token) const;
     QString fontFamily() const { return m_font.family(); }
     void setFontFamily(const QString &family);
     qreal fontSize() const { return m_font.pixelSize(); }
@@ -297,6 +299,7 @@ private:
 
     QString m_blockId;
     std::shared_ptr<TerminalCore> m_core;
+    uint64_t m_renderedSerial = 0; // terminalSerial last synced into this item's scene graph
     GhosttyRenderState m_renderState = nullptr;
     GhosttyRenderStateRowIterator m_rowIterator = nullptr;
     GhosttyRenderStateRowCells m_rowCells = nullptr;

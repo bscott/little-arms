@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::QString;
+use cxx_qt_lib::{QByteArray, QString};
 use rex_client::{Control, Endpoint, Event};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -28,7 +28,9 @@ use crate::terminal_ffi;
 #[cxx_qt::bridge]
 pub mod qobject {
     unsafe extern "C++" {
+        include!("cxx-qt-lib/qbytearray.h");
         include!("cxx-qt-lib/qstring.h");
+        type QByteArray = cxx_qt_lib::QByteArray;
         type QString = cxx_qt_lib::QString;
     }
 
@@ -44,6 +46,8 @@ pub mod qobject {
         #[qproperty(QString, blocks_json, cxx_name = "blocksJson")]
         /// The host whose session is shown: "local" or a host list id.
         #[qproperty(QString, host_key, cxx_name = "hostKey")]
+        /// Opaque identity of the connection that published the displayed view.
+        #[qproperty(QString, host_connection, cxx_name = "hostConnection")]
         /// Every host: the local server first, then the remote hosts from the
         /// local server's host list, with connection state and server.status.
         #[qproperty(QString, hosts_json, cxx_name = "hostsJson")]
@@ -92,6 +96,13 @@ pub mod qobject {
         fn write_to_block(self: Pin<&mut Workspace>, block_id: &QString, text: &QString);
         #[qinvokable]
         fn paste(self: Pin<&mut Workspace>, block_id: &QString, text: &QString);
+        /// Upload a captured image only to the connection that displayed this pane.
+        #[qinvokable]
+        #[cxx_name = "uploadImage"]
+        fn upload_image(self: Pin<&mut Workspace>, token: &QString, target_json: &QString, focus_revision: &QString, name: &QString, data: &QByteArray);
+        #[qsignal]
+        #[cxx_name = "imagePasteStatus"]
+        fn image_paste_status(self: Pin<&mut Workspace>, token: QString, state: QString, message: QString);
         #[qinvokable]
         #[cxx_name = "pasteTyped"]
         fn paste_typed(self: Pin<&mut Workspace>, block_id: &QString, text: &QString);
@@ -203,6 +214,7 @@ pub struct WorkspaceRust {
     view_json: QString,
     blocks_json: QString,
     host_key: QString,
+    host_connection: QString,
     hosts_json: QString,
     launch_error: QString,
     launch_pending: bool,
@@ -223,6 +235,7 @@ impl Default for WorkspaceRust {
             view_json: QString::default(),
             blocks_json: QString::default(),
             host_key: QString::default(),
+            host_connection: QString::default(),
             hosts_json: QString::default(),
             launch_error: QString::default(),
             launch_pending: false,
@@ -296,7 +309,27 @@ pub(crate) fn default_tailscale_hostname(host: &str) -> String {
     }
 }
 
+/// The pane and connection visible when a local paste was requested.
+#[derive(serde::Deserialize)]
+struct PasteTarget {
+    host: String,
+    session: String,
+    block: String,
+    connection: String,
+}
+
+impl PasteTarget {
+    fn parse(json: &QString) -> Option<Self> {
+        if json.len() > 32 * 1024 { return None; }
+        let target: Self = serde_json::from_str(&json.to_string()).ok()?;
+        if [&target.host, &target.session, &target.block].iter().any(|id| id.is_empty() || id.len() > 1024)
+            || target.connection.is_empty() || target.connection.len() > 128 { return None; }
+        Some(target)
+    }
+}
+
 enum Command {
+    UploadImage { token: String, target: PasteTarget, focus_revision: Option<u64>, name: String, data: QByteArray },
     Action(String, Value),
     FocusBlock(String),
     Claim(String),
@@ -427,6 +460,21 @@ impl qobject::Workspace {
     }
     pub fn paste(self: Pin<&mut Self>, block_id: &QString, text: &QString) {
         self.command(Command::Paste(block_id.to_string(), text.to_string()));
+    }
+    pub fn upload_image(mut self: Pin<&mut Self>, token: &QString, target_json: &QString, focus_revision: &QString, name: &QString, data: &QByteArray) {
+        let upload = || {
+            if token.is_empty() || token.len() > 128 { return Err("Invalid image paste token."); }
+            let target = PasteTarget::parse(target_json).ok_or(hub::TARGET_LOST)?;
+            let focus_revision = if focus_revision.is_empty() { None } else {
+                Some(focus_revision.to_string().parse().map_err(|_| hub::FOCUS_UNVERIFIED)?)
+            };
+            if !(1..=16 * 1024 * 1024).contains(&data.len()) { return Err("The image is empty or exceeds the 16 MiB upload limit."); }
+            let cmd = Command::UploadImage { token: token.to_string(), target, focus_revision, name: name.to_string(), data: data.clone() };
+            self.rust().commands.as_ref().ok_or(hub::TARGET_LOST)?.send(cmd).map_err(|_| hub::TARGET_LOST)
+        };
+        if let Err(message) = upload() {
+            self.as_mut().image_paste_status(token.clone(), QString::from("error"), QString::from(message));
+        }
     }
     pub fn paste_typed(self: Pin<&mut Self>, block_id: &QString, text: &QString) {
         self.command(Command::PasteTyped(block_id.to_string(), text.to_string()));
@@ -804,6 +852,8 @@ struct State {
     next_stream: u64,
     /// Counts connections, so a stream of an old one can't touch the new one.
     connection: u64,
+    /// The hub's view token (unlike this State, its count survives parking).
+    connection_token: String,
     /// The blocks we own, each with the session that holds it. Another
     /// client can take one; `refresh_view` notices and drops it here.
     owned: HashMap<String, String>,
@@ -820,6 +870,11 @@ struct State {
 
 fn window_of(view: &Value, window_id: &str) -> Option<Value> {
     view["windows"].as_array()?.iter().find(|w| w["window_id"] == window_id).cloned()
+}
+
+fn focused_block(view: &Value) -> Option<&str> {
+    let active = view["active_window_id"].as_str()?;
+    view["windows"].as_array()?.iter().find(|w| w["window_id"] == active)?["focused_block_id"].as_str()
 }
 
 /// A terminal block's working directory from its info: the shell's OSC 7
@@ -959,7 +1014,9 @@ fn release_terminal(block: &str) {
     terminal_ffi::release(block, STREAM_GENERATION.load(std::sync::atomic::Ordering::SeqCst));
 }
 
-async fn run_stream(control: &Control, endpoint: &Endpoint, session: &str, block: &str, generation: u64) -> bool {
+async fn run_stream(
+    control: &Control, endpoint: &Endpoint, session: &str, block: &str, generation: u64, connection_token: &str,
+) -> bool {
     let reply = control
         .call(
             "data.connect",
@@ -978,14 +1035,21 @@ async fn run_stream(control: &Control, endpoint: &Endpoint, session: &str, block
     match opened {
         Ok(Ok(mut stream)) => {
             let debug = std::env::var_os("LITTLE_ARMS_DEBUG").is_some();
-            terminal_ffi::begin(block, generation, stream.nonce);
+            // Dropping State or rebinding can abort this task while it waits for bytes.
+            struct EndStream<'a>(&'a str, u64);
+            impl Drop for EndStream<'_> {
+                fn drop(&mut self) {
+                    terminal_ffi::ended(self.0, self.1);
+                }
+            }
+            terminal_ffi::begin(block, generation, stream.nonce, connection_token);
+            let _end = EndStream(block, generation);
             while let Some(chunk) = stream.chunks.recv().await {
                 if debug {
                     eprintln!("little-arms: stream {block} +{} bytes", chunk.len());
                 }
                 terminal_ffi::feed(block, generation, &chunk);
             }
-            terminal_ffi::ended(block, generation);
             true
         }
         Ok(Err(e)) => {
@@ -1036,14 +1100,7 @@ impl State {
     }
 
     fn focused_block_in(&self, session: &str) -> Option<String> {
-        let view = self.views.get(session)?;
-        let active = view["active_window_id"].as_str()?;
-        view["windows"]
-            .as_array()?
-            .iter()
-            .find(|w| w["window_id"] == active)?["focused_block_id"]
-            .as_str()
-            .map(str::to_string)
+        focused_block(self.views.get(session)?).map(str::to_string)
     }
 
     /// The attached session that holds a tab, preferring the one on screen.
@@ -1289,10 +1346,11 @@ impl State {
         let endpoint = self.endpoint.clone();
         let inbox = self.inbox.clone();
         let connection = self.connection;
+        let connection_token = self.connection_token.clone();
         let key = block.clone();
         let task = tokio::spawn(async move {
             let started = Instant::now();
-            let opened = run_stream(&control, &endpoint, &session, &block, generation).await;
+            let opened = run_stream(&control, &endpoint, &session, &block, generation, &connection_token).await;
             // One that ran a while was fine; retry it straight away.
             let healthy = opened && started.elapsed() >= Duration::from_secs(5);
             let _ = inbox.send(HostInput::StreamEnded { block, connection, stream: id, healthy });
@@ -1578,6 +1636,7 @@ impl State {
             Command::Call(method, params) => self.control.send(&method, params),
             // The hub answers these itself.
             Command::Engaged
+            | Command::UploadImage { .. }
             | Command::Request(..)
             | Command::CallHost(..)
             | Command::RequestHost(..)
