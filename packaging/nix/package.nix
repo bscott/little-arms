@@ -64,6 +64,7 @@ rustPlatform.buildRustPackage {
     qt6.qtdeclarative
     qt6.qtwayland
     qt6.qtsvg
+    qt6.qtimageformats
     libxkbcommon
     wayland
   ];
