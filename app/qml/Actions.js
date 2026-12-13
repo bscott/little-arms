@@ -121,8 +121,10 @@ function expandShortcut(s) {
         .replace(/\bPageDown\b/g, "PgDown");
     if (!clean) return [];
     var out = [clean];
+    // Qt's XKB mapper matches Shift+/ and the resulting ? on the same press.
+    // Registering both forms makes the shortcut ambiguous.
     var shiftedMap = {
-        "/": "?", "=": "+", "-": "_", ",": "<", ".": ">", ";": ":", "'": "\"",
+        "=": "+", "-": "_", ",": "<", ".": ">", ";": ":", "'": "\"",
         "[": "{", "]": "}", "\\": "|", "`": "~",
         "1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "^", "7": "&", "8": "*", "9": "(", "0": ")"
     };
