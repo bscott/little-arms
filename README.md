@@ -37,6 +37,34 @@ curl -fsSLO https://raw.githubusercontent.com/ryanrhughes/little-arms/main/packa
 makepkg -si
 ```
 
+### Nix / NixOS
+
+The repository is a Nix flake (flakes must be enabled). It builds `libghostty-vt` and the app, so you don't need Zig or Qt installed.
+
+Run it without installing:
+
+```sh
+nix run github:ryanrhughes/little-arms
+```
+
+Install it into your user profile:
+
+```sh
+nix profile install github:ryanrhughes/little-arms
+```
+
+On NixOS, add the flake as an input and the package to your system:
+
+```nix
+# flake.nix
+inputs.little-arms.url = "github:ryanrhughes/little-arms";
+
+# configuration.nix (with `inputs` passed in through specialArgs)
+environment.systemPackages = [ inputs.little-arms.packages.${pkgs.system}.default ];
+```
+
+For development, `nix develop` in a clone opens a shell with Rust, Zig, Qt, and a prebuilt `libghostty-vt`, so `cargo build -p little-arms` works without running `scripts/build-libghostty-vt.sh`.
+
 ### Other Linux distributions (build from source)
 
 Little Arms targets Wayland and builds on any modern Linux distribution with Qt 6.9+ and Rust 1.90+.
