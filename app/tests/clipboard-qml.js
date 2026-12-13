@@ -48,7 +48,7 @@ function env() {
   c.term = {displaysConnection: id => !!id && id === c.displayed, bracketedPaste: () => c.bracketed, userInput() {}, hasSelection() {}};
   c.clipboardImage = {prepareClipboardImage: () => c.image};
   c.clipboardProbe = {clipboardText: () => c.text, primaryText: () => 'selection', swallowHeldKey: log('held')};
-  c.linkNotice = {imageResult: log('lost'), progress: log('progress')}; c.panes.refusePaste = c.refusePaste = log('refuse');
+  c.linkNotice = {failure: log('refuse'), imageResult: log('lost'), progress: log('progress')}; c.panes.refusePaste = c.refusePaste = log('refuse');
   handlers.runInContext(c);
   c.pasteConfirm = {open: false, card: {forceActiveFocus() {}}, closed() {}};
   vm.runInNewContext(method(confirm, 'ask') + '\n' + method(confirm, 'finish'), c.pasteConfirm);

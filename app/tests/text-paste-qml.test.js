@@ -63,7 +63,8 @@ for (const change of [c => c.Workspace.hostKey = 'other', c => c.Workspace.sessi
   c.performPaste('background', 'other'); assert.deepEqual(c.events, [['typed', 'background', 'plain'], reply()]);
   for (const text of ['a\nb', 'end\x1b[201~']) {
     c.events.length = 0; c.text = text; c.performPaste('background');
-    assert.deepEqual(c.events, [['typed', 'background', text], reply()]); assert(!c.pasteConfirm.open);
+    assert.deepEqual(kinds(c), ['refuse', 'rpc']); assert.match(c.events[0][1], /visible/);
+    assert.deepEqual(c.events[1], reply(c.events[0][1])); assert(!c.pasteConfirm.open);
   }
   c.events.length = 0; c.text = '\\'.repeat(500001); c.performPaste('background');
   assert.deepEqual(kinds(c), ['refuse', 'rpc']); assert.match(c.events[0][1], /Too big/);

@@ -741,7 +741,12 @@ Window {
             if (!owner || !owner.host_online || owner.host !== request.host || (request.session && owner.session_id !== request.session))
                 return pasteTargetLost();
         }
-        // No card at receipt (e.g. a remote request for another tab): check the size, then send.
+        // Without a visible card we can't check bracketed paste or ask for confirmation.
+        if (/[\r\n]/.test(text) || text.includes("\x1b[201~")) {
+            const message = "Make the target pane visible before pasting text that may run commands.";
+            linkNotice.failure(message, "Paste blocked");
+            return message;
+        }
         const error = panes.pasteSizeError(text);
         if (error) { panes.refusePaste(error); return error; }
         if (typed) Workspace.pasteTyped(target.address.block, text);
