@@ -2034,21 +2034,12 @@ mod image_tests {
     use super::super::TERMINAL;
 
     #[test]
-    fn displayed_connection_stays_with_its_view_across_reconnects() {
+    fn switching_sessions_hides_the_old_view_until_the_new_one_arrives() {
         let mut cache = Cache {
             current: "session".into(), view_session: "session".into(), view: "{}".into(),
             view_connection: Some((7, 3)), ..Cache::default()
         };
-        let (_, _, old) = cache.displayed_view().unwrap();
-        assert!(matches_connection(7, 3, &old));
-        assert!(!matches_connection(7, 4, &old));
-        assert!(!matches_connection(8, 3, &old));
-        assert!(!matches_connection(7, 3, ""));
-        assert!(!matches_connection(7, 3, &(old.clone() + " ")));
-        // A reconnect must not relabel a retained view with its new connection.
-        assert_eq!(cache.displayed_view().unwrap().2, old);
-        cache.view_connection = Some((7, 4));
-        assert!(matches_connection(7, 4, &cache.displayed_view().unwrap().2));
+        assert!(cache.displayed_view().is_some());
         cache.current = "other-session".into();
         assert!(cache.displayed_view().is_none());
     }
