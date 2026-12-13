@@ -297,6 +297,16 @@ QColor readableOn(const QColor &fg, const QColor &bg, const QColor &fallback)
     return contrast(Qt::black, bg) > contrast(Qt::white, bg) ? QColor(Qt::black) : QColor(Qt::white);
 }
 
+bool isGraphicsElement(char32_t cp)
+{
+    // Match Ghostty's contrast exemptions: box drawing and block elements,
+    // Powerline, and Symbols for Legacy Computing (including Supplement).
+    return (cp >= 0x2500 && cp <= 0x259F)
+        || (cp >= 0xE0B0 && cp <= 0xE0D7)
+        || (cp >= 0x1FB00 && cp <= 0x1FBFF)
+        || (cp >= 0x1CC00 && cp <= 0x1CEBF);
+}
+
 struct GridSize {
     uint16_t cols = 0;
     uint16_t rows = 0;
@@ -1419,7 +1429,10 @@ QSGNode *TerminalItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *)
                 }
             }
             const bool isInvisible = styled && cell.text.isEmpty() && fg == cell.bg;
-            if (!isInvisible && m_forceThemePalette && !m_palette.empty() && fg.rgb() != defaultFg.rgb()) {
+            // Drawing glyphs can use their foreground as a continuation of
+            // an adjacent cell's background, as in OpenCode's prompt border.
+            const bool adjustTextColor = !isInvisible && (cell.text.isEmpty() || !isGraphicsElement(cps[0]));
+            if (adjustTextColor && m_forceThemePalette && !m_palette.empty() && fg.rgb() != defaultFg.rgb()) {
                 // Snap arbitrary RGB/256 text colors to the nearest theme ANSI color.
                 int bestDist = INT_MAX;
                 QColor best = fg;
@@ -1438,7 +1451,7 @@ QSGNode *TerminalItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *)
                 best.setAlphaF(fg.alphaF());
                 fg = best;
             }
-            if (!isInvisible && (m_improveTextContrast || m_forceThemePalette)) {
+            if (adjustTextColor && (m_improveTextContrast || m_forceThemePalette)) {
                 const QColor effBg = cell.hasBg ? cell.bg : defaultBg;
                 QColor opaqueFg = fg;
                 opaqueFg.setAlphaF(1.0);
