@@ -169,6 +169,39 @@ Flickable {
             }
         }
 
+        SettingGroup {
+            id: install
+            title: "Install Rex on Other Devices"
+            property bool showCode: false
+            readonly property string storeUrl: "https://apps.apple.com/us/app/rex-by-superlogical/id6813649254"
+            SettingRow {
+                title: "Use on iOS and iPadOS"
+                desc: "Scan with the Camera app to open the App Store."
+                SettingButton {
+                    text: install.showCode ? "Hide QR" : "Set Up…"
+                    onClicked: install.showCode = !install.showCode
+                }
+            }
+            QrCode {
+                x: (parent.width - width) / 2
+                payload: install.showCode ? install.storeUrl : ""
+            }
+            SettingRow {
+                visible: install.showCode
+                title: "After installing Rex"
+                desc: "Select a server and scan its code in Rex."
+                SettingButton { text: "Pair…"; onClicked: page.navigate("server") }
+            }
+            SettingRow {
+                title: "Set up another server"
+                SettingButton {
+                    text: "Installation Guide"
+                    icon: "external-link"
+                    onClicked: Qt.openUrlExternally(Remote.rexInstallUrl)
+                }
+            }
+        }
+
         // SSH agent configuration section.
         SettingGroup {
             title: "SSH"

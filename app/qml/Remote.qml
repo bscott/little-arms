@@ -21,6 +21,32 @@ QtObject {
         || (localHost && localHost.status && localHost.status.tailscale) || null
     onLocalHostChanged: tailscaleOverride = null
 
+    // The settings connection can see policies that aren't sent at the
+    // workspace's older revision. Never reuse one after a reconnect.
+    property string policyConnection: ""
+    property var localPolicy: null
+    readonly property bool policyCurrent: !!localHost && localHost.state === "online"
+        && policyConnection === localHost.connection
+    readonly property bool tailscaleBlocked: policyCurrent && blocked(localPolicy, "tailscale")
+    function blocked(policy, feature) {
+        return !!policy && (policy.untrusted || !policy.remote_access?.allowed || !policy[feature]?.allowed);
+    }
+    function devices(h, params, cb) {
+        const connection = h.connection;
+        request(h.key, "little_arms.devices", Object.assign({}, params, {connection}), (ok, result) => {
+            const current = host(h.key);
+            if (!current || current.state !== "online" || current.connection !== connection) {
+                cb(false, {error: "The server connection changed."});
+                return;
+            }
+            if (ok && h.local) {
+                remote.localPolicy = result.policy;
+                remote.policyConnection = connection;
+            }
+            cb(ok, result);
+        });
+    }
+
     // Open the sign-in link once it exists; it can arrive after the call.
     property bool signingIn: false
     onTailscaleChanged: {
@@ -39,6 +65,10 @@ QtObject {
     property var pending: ({})
 
     function host(key) { return hosts.find(h => h.key === key) || null; }
+    function supportsUndoTime(key) {
+        const h = host(key);
+        return !!h && !!h.status && h.status.api_revision >= 33;
+    }
 
     // What to call a host in the UI. Rex says "This Mac"; we say this computer.
     function hostName(h) { return !h ? "" : h.local ? "This Computer" : (h.label || "Remote host"); }
@@ -112,11 +142,24 @@ QtObject {
         if (!h) return;
         if (h.state !== "online") { Workspace.retryHost(h.key); return; }
         const s = (sessions || []).find(x => x.host === h.key);
-        if (s) Nav.switchSession(s.session_id);
+        if (s) Nav.switchSession(s.session_id, s.host);
         else Nav.run("session.new", { host: h.key });
     }
 
     function tailscaleCall(method, params, cb) {
+        if (method !== "server.tailscale.disable" && method !== "server.tailscale.logout") {
+            if (localHost && localHost.status?.api_revision >= 39 && !policyCurrent) {
+                devices(localHost, {op: "status"}, (ok, result) => {
+                    if (ok) tailscaleCall(method, params, cb);
+                    else if (cb) cb(false, result);
+                });
+                return;
+            }
+            if (tailscaleBlocked) {
+                if (cb) cb(false, {error: "Device policy does not allow Tailscale."});
+                return;
+            }
+        }
         request("local", method, params || {}, (ok, result) => {
             if (ok && result && result.tailscale) remote.tailscaleOverride = result.tailscale;
             if (cb) cb(ok, result);

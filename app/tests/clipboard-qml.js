@@ -29,7 +29,7 @@ const handlers = new vm.Script(`
   middle = ${expr(pane, 'onPasteRequested')};
 `);
 function env() {
-  const c = vm.createContext({events: [], blockId: 'block', keyboardBlockId: 'block', displayed: '7:1',
+  const c = vm.createContext({sshPrompt: {visible: false}, Desktop: {quick: false}, events: [], blockId: 'block', keyboardBlockId: 'block', displayed: '7:1',
     text: 'plain', image: false, imagePasteSerial: 0, imagePasteToken: '', imagePasteProbing: false,
     pendingImageTarget: null, view: {session_id: 'session', revision: 17}, Prefs: {remoteControl: true},
     maxPasteBytes: Number(expr(area, 'readonly property int maxPasteBytes')), Nav: {}, topBar: {closeActivity() {}},

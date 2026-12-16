@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls.Basic as C
 import QtQuick.Effects
 import LittleArms
+import "Actions.js" as Actions
 
 // The Activity popup that the eye opens when the toolbar is showing.
 C.Popup {
@@ -44,7 +45,11 @@ C.Popup {
         function onHeightChanged() { Qt.callLater(pop.measure); }
         function onWidthChanged() { Qt.callLater(pop.measure); }
     }
+    function moveSelection(delta) { activity.moveSelection(delta); }
+    onOpened: search.forceActiveFocus()
     function openUnder(anchor) {
+        search.text = "";
+        activity.currentId = "";
         // Opening it, by click or by Ctrl+., is using the window.
         Nav.engaged = true;
         parent = anchor;
@@ -118,10 +123,35 @@ C.Popup {
                 }
             }
         }
-        Flickable {
+        Rectangle {
             width: parent.width
-            // The header and padding take about 44px of the room.
-            height: Math.min(activity.implicitHeight, 420, Math.max(60, pop.room - 44))
+            height: 30
+            radius: Style.r(8)
+            color: Style.t.field
+            TextInput {
+                id: search
+                anchors.fill: parent
+                anchors.leftMargin: 9; anchors.rightMargin: 9
+                verticalAlignment: TextInput.AlignVCenter
+                font.family: Style.uiFont; font.pixelSize: 13
+                color: Style.t.text
+                clip: true
+                onTextChanged: { activity.currentId = ""; scroller.contentY = 0; }
+                Text {
+                    visible: !search.text; text: "Filter activity…"; font: search.font
+                    color: Style.t.textPlaceholder; anchors.verticalCenter: parent.verticalCenter
+                }
+                Keys.onShortcutOverride: event => {
+                    if (Actions.listDirection(event, Nav.listBindings)) event.accepted = true;
+                }
+                Keys.onPressed: event => activity.keyPress(event, search)
+            }
+        }
+        Flickable {
+            id: scroller
+            width: parent.width
+            // The header, search and padding take about 78px of the room.
+            height: Math.min(activity.implicitHeight, 420, Math.max(60, pop.room - 78))
             interactive: contentHeight > height
             contentHeight: activity.implicitHeight
             clip: true
@@ -131,6 +161,12 @@ C.Popup {
                 width: parent.width
                 sessions: pop.sessions
                 blocks: pop.blocks
+                keyboard: true
+                filter: search.text
+                onReveal: (top, bottom) => {
+                    if (top < scroller.contentY) scroller.contentY = top;
+                    else if (bottom > scroller.contentY + scroller.height) scroller.contentY = bottom - scroller.height;
+                }
                 isUnread: pop.isUnread
                 onPicked: pop.close()
             }

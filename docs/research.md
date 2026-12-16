@@ -4,6 +4,8 @@ Rex is a terminal multiplexer with a server/client split; Little Arms is a Linux
 
 Research done 2026-11-25 against Rex server `0.1.0-snapshot.2629` (API revision 23) and Rex for Mac `0.1.0-preview.34` (build 2116).
 
+For changes since the first Little Arms release, see the [December 15 Mac client comparison](research/mac-changes-2026-12-15.md). The inventory below describes the November baseline.
+
 Deep-dive appendices:
 
 - [research/api-protocol.md](research/api-protocol.md): the full server API, every event, and how clients connect.

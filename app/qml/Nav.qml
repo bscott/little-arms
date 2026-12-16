@@ -9,18 +9,33 @@ import LittleArms
 QtObject {
     // `windowId` is the tab expected to show, or "" when only the session
     // (or "some other tab") is known.
-    signal switching(string sessionId, string windowId)
+    signal openFile(string url)
+    signal switching(string sessionId, string windowId, string host)
     // A switch is on its way in (Main sets it). Clicking the tab still shown
     // then is a move too: back to it.
     property bool pending: false
 
-    function focusWindow(sessionId, windowId) {
-        switching(sessionId, windowId);
-        Workspace.focusWindow(sessionId, windowId);
+    function focusWindow(sessionId, windowId, host) {
+        if (Desktop.quick && (sessionId !== Workspace.sessionId || (host && host !== Workspace.hostKey))) return;
+        switching(sessionId, windowId, host || "");
+        Workspace.switchSession(host || "", sessionId, windowId);
     }
-    function switchSession(sessionId) {
-        switching(sessionId, "");
-        Workspace.switchSession(sessionId);
+    function switchSession(sessionId, host) {
+        focusWindow(sessionId, "", host);
+    }
+    function openTabMenu(menu, anchor, point, sessions, sessionId, windowId) {
+        const source = sessions.find(s => s.session_id === sessionId);
+        if (!source) return;
+        const args = { session_id: sessionId, window_id: windowId };
+        menu.items = [
+            { title: "Move to Session…", icon: "gallery-vertical-end",
+              enabled: source.host_online && sessions.some(s => s.host === source.host && s.session_id !== sessionId),
+              run: () => Nav.run("client.tab.move_to_session", args) },
+            { separator: true },
+            { title: "Close Other Tabs", enabled: source.windows.length > 1, run: () => Nav.run("client.tab.close_others", args) },
+            { title: "Close Tab", icon: "x", run: () => Nav.run("client.tab.close", args) },
+        ];
+        menu.openAt(anchor, point.x, point.y);
     }
     // Making a tab or session shows it, so buttons and menus run these
     // through the window too (Main's `run`), the way their shortcuts do.
@@ -36,6 +51,9 @@ QtObject {
     // True while Settings > Shortcuts is capturing a chord, so global chords
     // like Ctrl+Shift+P and Ctrl+, are recorded instead of triggering.
     property bool recordingShortcut: false
+    readonly property var listBindings: {
+        try { return JSON.parse(Prefs.customShortcuts || "{}"); } catch (e) { return {}; }
+    }
     signal keyHeld(int key, int scan)
     function holdKey(key, scan) { keyHeld(key, scan || 0); }
     function run(name, args) { actionRequested(name, args || {}); }

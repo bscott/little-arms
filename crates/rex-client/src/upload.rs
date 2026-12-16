@@ -1,4 +1,4 @@
-//! One-shot terminal uploads over `rex.data.bytes.v1`.
+//! Terminal and filesystem uploads over `rex.data.bytes.v1`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -113,6 +113,82 @@ async fn upload_terminal_with_timeouts(
         Error::Call { .. } => Known("Rex rejected the terminal upload request."),
         _ => Known("Could not reserve a terminal upload with Rex."),
     })?;
+    transfer(control, endpoint, response, Body::Image(bytes), Some(transfer_timeout), write_timeout).await
+}
+
+/// A detached filesystem block must be closed on success, error and cancellation.
+struct FsBlock(Control, String, String);
+
+impl Drop for FsBlock {
+    fn drop(&mut self) {
+        self.0.send("block.close", serde_json::json!({"session_id": self.1, "block_id": self.2}));
+    }
+}
+
+/// Stream one tar root into an existing directory. This does not type anything.
+/// The caller chooses a fresh root name, since Rex replaces existing files.
+/// End with one empty chunk only on success. Dropping the sender aborts.
+pub async fn upload_archive(
+    control: &Control,
+    endpoint: &Endpoint,
+    session: &str,
+    directory: &str,
+    entries: usize,
+    size: u64,
+    chunks: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> Result<(), UploadError> {
+    // Let the create call finish even if the user cancels during its reply.
+    // Its output will drop (and close the block) if nobody awaits it.
+    let create = control.clone();
+    let sid = session.to_owned();
+    let fs = tokio::spawn(async move {
+        let block = create.call("session.new_block", serde_json::json!({
+            "session_id": sid, "flavor": "com.superlogical.fs.fs"
+        })).await.map_err(|_| Known("The server could not start a file transfer."))?;
+        let id = block["block_id"].as_str().filter(|id| !id.is_empty())
+            .ok_or(Known("Missing Rex transfer block."))?;
+        Ok::<_, UploadError>(FsBlock(create, sid, id.to_owned()))
+    }).await.map_err(|_| Known("Could not start the file transfer."))??;
+    let response = control.call("com.superlogical.fs.upload_begin", serde_json::json!({
+        "session_id": session, "block_id": fs.2,
+        "args": { "ref": upload_ref()?, "path": format!("{}/", directory.trim_end_matches('/')),
+                  "roots": 1, "entries": entries, "size": size }
+    })).await.map_err(|_| Known("Rex could not write to the shell folder. Check permissions and free space."))?;
+    if response["path"] != directory {
+        return Err(Known("The upload directory changed."));
+    }
+    // Unlike a bounded clipboard image, a folder may take hours to transfer.
+    transfer(control, endpoint, response, Body::Archive(chunks), None, UPLOAD_WRITE_TIMEOUT).await
+}
+
+enum Body<'a> {
+    Image(&'a [u8]),
+    Archive(tokio::sync::mpsc::Receiver<Vec<u8>>),
+}
+
+impl Body<'_> {
+    async fn next(&mut self) -> Result<Vec<u8>, UploadError> {
+        match self {
+            Self::Image(bytes) => {
+                let (chunk, rest) = bytes.split_at(UPLOAD_CHUNK.min(bytes.len()));
+                *bytes = rest;
+                Ok(chunk.to_vec())
+            }
+            Self::Archive(chunks) => tokio::time::timeout(UPLOAD_TIMEOUT, chunks.recv()).await
+                .map_err(|_| Known("Reading the dropped file timed out."))?
+                .ok_or(Known("Could not read all of the dropped files.")),
+        }
+    }
+}
+
+async fn transfer(
+    control: &Control,
+    endpoint: &Endpoint,
+    response: serde_json::Value,
+    mut body: Body<'_>,
+    transfer_timeout: Option<Duration>,
+    write_timeout: Duration,
+) -> Result<(), UploadError> {
     // The server issues the ticket during the call; only it knows the exact expiry.
     let received = tokio::time::Instant::now();
 
@@ -172,21 +248,24 @@ async fn upload_terminal_with_timeouts(
         return reply_close(&mut ws, Err(Known("The Rex upload connection closed before it was ready."))).await;
     }
 
-    let deadline = tokio::time::Instant::now() + transfer_timeout;
+    let deadline = transfer_timeout.map(|limit| tokio::time::Instant::now() + limit);
     let (mut sink, mut source) = ws.split();
     let mut output_closed = false;
     let committing = AtomicBool::new(false);
     // An empty binary message is the input half-close, not another data chunk.
-    for chunk in bytes.chunks(UPLOAD_CHUNK).chain(std::iter::once(&[][..])) {
+    loop {
+        let chunk = body.next().await?;
+        let last = chunk.is_empty();
         if control.is_closed() {
             return Err(Known("The Rex control connection closed before the upload finished."));
         }
-        let write_deadline = deadline.min(tokio::time::Instant::now() + write_timeout);
+        let write_deadline = tokio::time::Instant::now() + write_timeout;
+        let write_deadline = deadline.map_or(write_deadline, |limit| limit.min(write_deadline));
         let outcome = {
             let send = async {
                 // A server close may be read before this send is first polled.
-                if chunk.is_empty() { committing.store(true, Ordering::Relaxed); }
-                sink.send(Message::binary(chunk.to_vec())).await
+                if last { committing.store(true, Ordering::Relaxed); }
+                sink.send(Message::binary(chunk)).await
             };
             let timeout = tokio::time::sleep_until(write_deadline);
             tokio::pin!(send, timeout);
@@ -212,7 +291,9 @@ async fn upload_terminal_with_timeouts(
         if let Some((close, result)) = outcome {
             return if close { reply_close(&mut sink, result).await } else { result };
         }
+        if last { break; }
     }
+    let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + UPLOAD_TIMEOUT);
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(interrupted(true, "Waiting for the Rex upload result timed out."));

@@ -35,6 +35,10 @@ fn split_cli_args(args: impl IntoIterator<Item = OsString>) -> Result<(Vec<OsStr
 }
 
 fn main() {
+    // An askpass prompt is untrusted plain text, never a Qt or -e argument.
+    if let Some(socket) = std::env::var_os("LITTLE_ARMS_ASKPASS_SOCKET") {
+        std::process::exit(if workspace::ssh::askpass(socket).is_ok() { 0 } else { 1 });
+    }
     let (qt_args, exec_cmd) = match split_cli_args(std::env::args_os()) {
         Ok(parsed) => parsed,
         Err(msg) => {

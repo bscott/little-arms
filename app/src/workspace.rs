@@ -10,6 +10,7 @@
 
 mod forward;
 mod hub;
+pub(crate) mod ssh;
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
@@ -48,6 +49,7 @@ pub mod qobject {
         #[qproperty(QString, host_key, cxx_name = "hostKey")]
         /// Opaque identity of the connection that published the displayed view.
         #[qproperty(QString, host_connection, cxx_name = "hostConnection")]
+        #[qproperty(QString, drops_json, cxx_name = "dropsJson")]
         /// Every host: the local server first, then the remote hosts from the
         /// local server's host list, with connection state and server.status.
         #[qproperty(QString, hosts_json, cxx_name = "hostsJson")]
@@ -62,7 +64,7 @@ pub mod qobject {
         type Workspace = super::WorkspaceRust;
 
         #[qinvokable]
-        fn start(self: Pin<&mut Workspace>, preferred_session: &QString, client_label: &QString);
+        fn start(self: Pin<&mut Workspace>, preferred_session: &QString, client_label: &QString, quick_host: &QString, linked: bool);
         #[qinvokable]
         #[cxx_name = "runAction"]
         fn run_action(self: Pin<&mut Workspace>, name: &QString, args_json: &QString);
@@ -74,11 +76,8 @@ pub mod qobject {
         #[cxx_name = "claimBlock"]
         fn claim_block(self: Pin<&mut Workspace>, block_id: &QString);
         #[qinvokable]
-        #[cxx_name = "focusWindow"]
-        fn focus_window(self: Pin<&mut Workspace>, session_id: &QString, window_id: &QString);
-        #[qinvokable]
         #[cxx_name = "switchSession"]
-        fn switch_session(self: Pin<&mut Workspace>, session_id: &QString);
+        fn switch_session(self: Pin<&mut Workspace>, host: &QString, session_id: &QString, window_id: &QString);
         #[qinvokable]
         #[cxx_name = "sendKey"]
         fn send_key(self: Pin<&mut Workspace>, block_id: &QString, key_json: &QString);
@@ -103,6 +102,18 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "imagePasteStatus"]
         fn image_paste_status(self: Pin<&mut Workspace>, token: QString, state: QString, message: QString);
+        #[qinvokable]
+        #[cxx_name = "dropFiles"]
+        fn drop_files(self: Pin<&mut Workspace>, target_json: &QString, paths_json: &QString);
+        #[qinvokable]
+        #[cxx_name = "cancelDrop"]
+        fn cancel_drop(self: Pin<&mut Workspace>, id: &QString);
+        #[qsignal]
+        #[cxx_name = "dropNotice"]
+        fn drop_notice(self: Pin<&mut Workspace>, message: QString);
+        #[qsignal]
+        #[cxx_name = "splitBalanced"]
+        fn split_balanced(self: Pin<&mut Workspace>, session_id: QString);
         #[qinvokable]
         #[cxx_name = "pasteTyped"]
         fn paste_typed(self: Pin<&mut Workspace>, block_id: &QString, text: &QString);
@@ -142,6 +153,15 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "probeHost"]
         fn probe_host(self: Pin<&mut Workspace>, id: &QString, address: &QString);
+        #[qsignal]
+        #[cxx_name = "sshPrompt"]
+        fn ssh_prompt(self: Pin<&mut Workspace>, id: QString, host: QString, message: QString, question: QString);
+        #[qsignal]
+        #[cxx_name = "sshRetry"]
+        fn ssh_retry(self: Pin<&mut Workspace>, key: QString, message: QString);
+        #[qinvokable]
+        #[cxx_name = "answerSsh"]
+        fn answer_ssh(self: Pin<&mut Workspace>, id: &QString, cancel: bool, answer: &QString);
         /// Ctrl+click on a link in a terminal. A localhost web link in a
         /// remote host's terminal is forwarded to this computer first; the
         /// result comes back as `linkReady`.
@@ -173,6 +193,9 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "guessHostName"]
         fn guess_host_name(&self, address: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "qrModules"]
+        fn qr_modules(&self, text: &QString) -> QString;
         /// Dismiss a `-e` launch error overlay and continue into the workspace.
         #[qinvokable]
         #[cxx_name = "clearLaunchError"]
@@ -201,6 +224,9 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setStartupCommand"]
         fn set_startup_command(&self, command: &QString);
+        #[qinvokable]
+        #[cxx_name = "setSessionOptions"]
+        fn set_session_options(&self, close_last: bool, undo_secs: i32, folder: &QString);
     }
 
     impl cxx_qt::Threading for Workspace {}
@@ -215,11 +241,13 @@ pub struct WorkspaceRust {
     blocks_json: QString,
     host_key: QString,
     host_connection: QString,
+    drops_json: QString,
     hosts_json: QString,
     launch_error: QString,
     launch_pending: bool,
     host_name: QString,
     default_tailscale_hostname: QString,
+    ssh_answers: HashMap<String, mpsc::UnboundedSender<Option<String>>>,
     commands: Option<mpsc::UnboundedSender<Command>>,
 }
 
@@ -236,11 +264,13 @@ impl Default for WorkspaceRust {
             blocks_json: QString::default(),
             host_key: QString::default(),
             host_connection: QString::default(),
+            drops_json: QString::from("[]"),
             hosts_json: QString::default(),
             launch_error: QString::default(),
             launch_pending: false,
             host_name: QString::from(&host),
             default_tailscale_hostname: QString::from(&ts_host),
+            ssh_answers: HashMap::new(),
             commands: None,
         }
     }
@@ -329,12 +359,14 @@ impl PasteTarget {
 }
 
 enum Command {
+    DropFiles(PasteTarget, Vec<String>),
+    CancelDrop(String),
     UploadImage { token: String, target: PasteTarget, focus_revision: Option<u64>, name: String, data: QByteArray },
     Action(String, Value),
     FocusBlock(String),
     Claim(String),
     FocusWindow(String, String),
-    SwitchSession(String),
+    SwitchSession { host: String, session: String, window: String },
     Key(String, Value),
     Write(String, String),
     /// Bytes for this block itself, whether or not it has focus (the
@@ -370,6 +402,9 @@ pub(crate) struct LaunchCommand {
     pub cwd: Option<String>,
 }
 
+// Immutable after the QML window has chosen its startup destination.
+static QUICK: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+static LINK_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAUNCH_COMMAND: Mutex<Option<LaunchCommand>> = Mutex::new(None);
 
 /// Command passed after `-e` on the command line, run once when the local
@@ -381,7 +416,7 @@ pub fn set_launch_command(argv: Vec<String>, cwd: Option<String>) {
 impl qobject::Workspace {
     /// Start connecting. The client label goes in from the start, so even the
     /// first hello to each host carries it.
-    pub fn start(mut self: Pin<&mut Self>, preferred_session: &QString, client_label: &QString) {
+    pub fn start(mut self: Pin<&mut Self>, preferred_session: &QString, client_label: &QString, quick_host: &QString, linked: bool) {
         if self.rust().commands.is_some() {
             return;
         }
@@ -390,6 +425,10 @@ impl qobject::Workspace {
         self.as_mut().set_status(QString::from("connecting"));
         let qt = self.qt_thread();
         let preferred = preferred_session.to_string();
+        if !quick_host.is_empty() {
+            let _ = QUICK.set((quick_host.to_string(), preferred.clone()));
+        }
+        LINK_LAUNCH.store(linked, std::sync::atomic::Ordering::Relaxed);
         let label = client_label.to_string().trim().to_string();
         let launch = LAUNCH_COMMAND.lock().unwrap().take();
         self.as_mut().set_launch_pending(launch.is_some());
@@ -425,6 +464,12 @@ impl qobject::Workspace {
         }
     }
 
+    pub fn answer_ssh(self: Pin<&mut Self>, id: &QString, cancel: bool, answer: &QString) {
+        if let Some(tx) = self.rust().ssh_answers.get(&id.to_string()) {
+            let _ = tx.send((!cancel).then(|| answer.to_string()));
+        }
+    }
+
     pub fn run_action(self: Pin<&mut Self>, name: &QString, args_json: &QString) {
         let args = serde_json::from_str(&args_json.to_string()).unwrap_or(Value::Null);
         self.command(Command::Action(name.to_string(), args));
@@ -435,11 +480,10 @@ impl qobject::Workspace {
     pub fn focus_block(self: Pin<&mut Self>, block_id: &QString) {
         self.command(Command::FocusBlock(block_id.to_string()));
     }
-    pub fn focus_window(self: Pin<&mut Self>, session_id: &QString, window_id: &QString) {
-        self.command(Command::FocusWindow(session_id.to_string(), window_id.to_string()));
-    }
-    pub fn switch_session(self: Pin<&mut Self>, session_id: &QString) {
-        self.command(Command::SwitchSession(session_id.to_string()));
+    pub fn switch_session(self: Pin<&mut Self>, host: &QString, session_id: &QString, window_id: &QString) {
+        self.command(Command::SwitchSession {
+            host: host.to_string(), session: session_id.to_string(), window: window_id.to_string(),
+        });
     }
     pub fn send_key(self: Pin<&mut Self>, block_id: &QString, key_json: &QString) {
         if let Ok(key) = serde_json::from_str(&key_json.to_string()) {
@@ -475,6 +519,20 @@ impl qobject::Workspace {
         if let Err(message) = upload() {
             self.as_mut().image_paste_status(token.clone(), QString::from("error"), QString::from(message));
         }
+    }
+    pub fn drop_files(self: Pin<&mut Self>, target_json: &QString, paths_json: &QString) {
+        if let Some(target) = PasteTarget::parse(target_json)
+            && paths_json.len() <= 512 * 1024
+            && let Ok(paths) = serde_json::from_str::<Vec<String>>(&paths_json.to_string())
+            && (1..=64).contains(&paths.len())
+        {
+            self.command(Command::DropFiles(target, paths));
+        } else {
+            self.drop_notice(QString::from("Drop up to 64 local files or folders on a connected terminal."));
+        }
+    }
+    pub fn cancel_drop(self: Pin<&mut Self>, id: &QString) {
+        self.command(Command::CancelDrop(id.to_string()));
     }
     pub fn paste_typed(self: Pin<&mut Self>, block_id: &QString, text: &QString) {
         self.command(Command::PasteTyped(block_id.to_string(), text.to_string()));
@@ -521,6 +579,21 @@ impl qobject::Workspace {
     }
     pub fn guess_host_name(&self, address: &QString) -> QString {
         QString::from(&Endpoint::guess_name(&address.to_string()))
+    }
+    /// Render locally. An invitation must never go to an image service,
+    /// a resource URL, or a disk cache.
+    pub fn qr_modules(&self, text: &QString) -> QString {
+        use qrcodegen::{QrCode, QrCodeEcc};
+        let text = text.to_string();
+        if text.is_empty() || text.len() > 2048 { return QString::default(); }
+        let Ok(code) = QrCode::encode_text(&text, QrCodeEcc::Medium) else { return QString::default() };
+        let mut modules = String::new();
+        for y in 0..code.size() {
+            for x in 0..code.size() {
+                modules.push(if code.get_module(x, y) { '1' } else { '0' });
+            }
+        }
+        QString::from(&modules)
     }
     pub fn clear_launch_error(self: Pin<&mut Self>) {
         self.set_launch_error(QString::default());
@@ -582,10 +655,73 @@ impl qobject::Workspace {
         let parsed = split_shell_command(&command.to_string());
         *STARTUP_COMMAND.lock().unwrap() = (!parsed.is_empty()).then_some(parsed);
     }
+    pub fn set_session_options(&self, close_last: bool, undo_secs: i32, folder: &QString) {
+        *SESSION_OPTIONS.lock().unwrap() = SessionOptions {
+            close_last,
+            undo_secs: undo_secs.clamp(0, 300) as u32,
+            folder: folder.to_string(),
+        };
+    }
 }
 
 static AUTOBALANCE_SPLITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STARTUP_COMMAND: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+struct SessionOptions {
+    close_last: bool,
+    undo_secs: u32,
+    folder: String,
+}
+
+static SESSION_OPTIONS: Mutex<SessionOptions> =
+    Mutex::new(SessionOptions { close_last: false, undo_secs: 60, folder: String::new() });
+
+fn initial_shell(local: bool) -> Value {
+    let folder = SESSION_OPTIONS.lock().unwrap().folder.clone();
+    // Resolve the path on the selected server, never against this client's home.
+    shell_block(local, (!folder.is_empty()).then_some(folder))
+}
+
+fn close_payload(mut payload: Value, server_revision: u32, seconds: u32) -> Value {
+    if seconds > 0 {
+        // Older servers silently ignore seconds. Newer ones accept seconds
+        // even when we negotiated 23, and ignore the boolean at API 33+.
+        if server_revision >= 33 {
+            payload["undoable_for_secs"] = seconds.into();
+        } else {
+            payload["undoable"] = true.into();
+        }
+    }
+    payload
+}
+
+/// A session can have detached blocks (e.g. a running transfer). Only
+/// close the whole session if this operation would close every block in it.
+fn closes_entire_session(list: &Value, window: &str, pane: Option<&str>) -> bool {
+    list["blocks"].as_array().is_some_and(|blocks| {
+        !blocks.is_empty() && blocks.iter().all(|b| {
+            b["placement"] == "placed" && b["window_id"] == window
+                && pane.is_none_or(|id| b["block_id"] == id)
+        })
+    })
+}
+
+fn transfer_destination<'a>(
+    order: &'a [(String, String)], source: &str, action: &str, args: &Value,
+) -> Option<&'a str> {
+    if order.len() < 2 { return None; }
+    let at = order.iter().position(|(id, _)| id == source)?;
+    let dest = match action {
+        "client.tab.move_to_next_session" => (at + 1) % order.len(),
+        "client.tab.move_to_previous_session" => (at + order.len() - 1) % order.len(),
+        "client.tab.move_to_session" => {
+            let target = args["to_session_id"].as_str()?;
+            order.iter().position(|(id, _)| id == target && id != source)?
+        }
+        _ => return None,
+    };
+    Some(&order[dest].0)
+}
 
 fn split_shell_command(input: &str) -> Vec<String> {
     let mut args = Vec::new();
@@ -692,9 +828,41 @@ fn axis_weight(node: &Value, direction: &str) -> usize {
     }
 }
 
+// Client actions use session.new_split's fractional before (left/top)
+// share. The CLI's `rex split --ratio PCT` goes directly to the server.
+fn split_ratio(args: &Value) -> rex_client::Result<Option<f64>> {
+    let Some(value) = args.get("ratio") else { return Ok(None) };
+    match value.as_f64() {
+        Some(ratio) if ratio > 0.0 && ratio < 1.0 => Ok(Some(ratio)),
+        _ => Err(rex_client::Error::Protocol("ratio must be greater than 0 and less than 1".into())),
+    }
+}
+
+struct SplitResize<'a> {
+    split: &'a Value,
+    direction: &'static str,
+    before: String,
+    after: String,
+    ratio: f64,
+}
+
+impl SplitResize<'_> {
+    fn payload(&self, session: &str) -> Value {
+        json!({"session_id": session, "direction": self.direction, "before_block_id": self.before,
+               "after_block_id": self.after, "ratio": self.ratio})
+    }
+
+    // A parent split may also need balancing. Only the new split, still
+    // at the requested ratio, can trigger the notice.
+    fn overrides(&self, id: Option<&str>, requested: Option<f64>) -> bool {
+        id.is_some() && self.split["split_id"].as_str() == id
+            && requested.is_some_and(|r| self.split["ratio"].as_f64().is_some_and(|v| (r - v).abs() < 1e-6))
+    }
+}
+
 /// Compute `session.resize_pane` payloads that equalize every split in `layout`.
-fn balanced_split_resizes(layout: &Value) -> Vec<(&'static str, String, String, f64)> {
-    fn walk(node: &Value, out: &mut Vec<(&'static str, String, String, f64)>) {
+fn balanced_split_resizes(layout: &Value) -> Vec<SplitResize<'_>> {
+    fn walk<'a>(node: &'a Value, out: &mut Vec<SplitResize<'a>>) {
         let split = &node["split"];
         if !split.is_object() {
             return;
@@ -714,7 +882,7 @@ fn balanced_split_resizes(layout: &Value) -> Vec<(&'static str, String, String, 
             let target = w_before as f64 / (w_before + w_after) as f64;
             let current = split["ratio"].as_f64().unwrap_or(0.5);
             if (current - target).abs() > 0.01 {
-                out.push((dir, b_id, a_id, target));
+                out.push(SplitResize { split, direction: dir, before: b_id, after: a_id, ratio: target });
             }
         }
         walk(before, out);
@@ -782,6 +950,7 @@ struct Dirty {
 /// and its own data streams reporting back.
 enum HostInput {
     Hub(hub::HostCmd),
+    SplitBalanced { session: String },
     /// A terminal stream ended, failed to open, or was refused.
     StreamEnded { block: String, connection: u64, stream: u64, healthy: bool },
     /// Time to try a failed stream again.
@@ -1112,19 +1281,14 @@ impl State {
     }
 
     fn terminal_blocks(view: &Value) -> Vec<String> {
-        let mut out = Vec::new();
-        for window in view["windows"].as_array().into_iter().flatten() {
-            for layer in window["layers"].as_array().into_iter().flatten() {
-                for block in layer["blocks"].as_array().into_iter().flatten() {
-                    if block["creator_name"] == TERMINAL
-                        && let Some(id) = block["block_id"].as_str()
-                    {
-                        out.push(id.to_string());
-                    }
-                }
-            }
-        }
-        out
+        view["windows"].as_array().into_iter().flatten().flat_map(Self::window_terminals).collect()
+    }
+
+    fn window_terminals(window: &Value) -> impl Iterator<Item = String> {
+        window["layers"].as_array().into_iter().flatten()
+            .flat_map(|layer| layer["blocks"].as_array().into_iter().flatten())
+            .filter(|block| block["creator_name"] == TERMINAL)
+            .filter_map(|block| block["block_id"].as_str().map(str::to_string))
     }
 
     async fn attach(&mut self, session: &str) -> rex_client::Result<()> {
@@ -1440,11 +1604,20 @@ impl State {
                 self.prune();
                 self.refresh_order().await;
                 if id == self.current {
+                    // The drop-down belongs to this session. Once it's gone,
+                    // let its window close without taking over another shell.
+                    if QUICK.get().is_some() {
+                        self.current.clear();
+                        self.publish_view();
+                        return;
+                    }
                     match self.order.first().map(|(id, _)| id.clone()) {
                         Some(next) => {
                             let _ = self.switch_to(&next).await;
                         }
-                        None if self.local => {
+                        // An immediately exiting startup command would otherwise
+                        // create and destroy replacement sessions forever.
+                        None if self.local && !SESSION_OPTIONS.lock().unwrap().close_last => {
                             let _ = self.new_session(None).await;
                         }
                         None => {
@@ -1468,11 +1641,39 @@ impl State {
                         }
                     }
                     "session_label_changed" => self.refresh_order().await,
-                    "block_event" => self.handle_block_event(&inner["payload"]),
+                    "block_event" => {
+                        let payload = &inner["payload"];
+                        if payload["name"] == "child_exited" && payload["creator_name"] == TERMINAL {
+                            self.close_after_exit(&session, payload).await;
+                        } else {
+                            self.handle_block_event(payload);
+                        }
+                    }
                     _ => {}
                 }
             }
             _ => {}
+        }
+    }
+
+    /// An empty view alone could mean a transfer or an incomplete bootstrap.
+    /// Require a real program exit in a terminal we were using and confirm
+    /// the server has no remaining blocks, including detached ones.
+    async fn close_after_exit(&mut self, session: &str, payload: &Value) {
+        let Some(block) = payload["block_id"].as_str() else { return };
+        if !SESSION_OPTIONS.lock().unwrap().close_last
+            || !self.attached.contains(session)
+            || (session != self.current && self.owned.get(block).is_none_or(|s| s != session))
+            || self.views.get(session).and_then(|v| layer_of(v, block)).is_none()
+        {
+            return;
+        }
+        let args = json!({"session_id": session});
+        if let Ok(list) = self.control.call("session.list_blocks", args.clone()).await
+            && list["blocks"].as_array().is_some_and(Vec::is_empty)
+            && SESSION_OPTIONS.lock().unwrap().close_last
+        {
+            self.control.send("session.destroy", args);
         }
     }
 
@@ -1517,7 +1718,7 @@ impl State {
     }
 
     async fn new_session(&mut self, label: Option<&str>) -> rex_client::Result<()> {
-        let initial = shell_block(self.local, None);
+        let initial = initial_shell(self.local);
         let mut request = json!({"initial_windows": [{"layout": initial}]});
         if let Some(label) = label.filter(|l| !l.is_empty()) {
             request["label"] = label.into();
@@ -1549,11 +1750,6 @@ impl State {
                 }
                 self.control
                     .send("session.focus_window", json!({"session_id": self.current, "window_id": window}));
-            }
-            Command::SwitchSession(id) => {
-                if id != self.current {
-                    self.switch_to(&id).await?;
-                }
             }
             Command::Key(block, key) => {
                 self.reclaim(&block).await;
@@ -1636,7 +1832,10 @@ impl State {
             Command::Call(method, params) => self.control.send(&method, params),
             // The hub answers these itself.
             Command::Engaged
+            | Command::SwitchSession { .. }
             | Command::UploadImage { .. }
+            | Command::DropFiles(..)
+            | Command::CancelDrop(..)
             | Command::Request(..)
             | Command::CallHost(..)
             | Command::RequestHost(..)
@@ -1753,6 +1952,7 @@ impl State {
         const ACTIONS: &[&str] = &[
             "client.close", "client.tab.close", "client.tab.goto", "client.tab.new", "client.tab.next",
             "client.tab.previous", "client.tab.rename", "client.undo_close", "pane.balance", "pane.close",
+            "client.tab.move_to_session", "client.tab.move_to_previous_session", "client.tab.move_to_next_session",
             "pane.float", "pane.focus.down", "pane.focus.left", "pane.focus.right", "pane.focus.up",
             "pane.focus_next", "pane.focus_previous", "pane.minimize_all_floating", "pane.minimize_floating",
             "pane.move.down", "pane.move.left", "pane.move.right", "pane.move.up", "pane.new_floating",
@@ -1788,6 +1988,35 @@ impl State {
             Err((code, message)) => json!({"call_id": call_id, "error": {"code": code, "message": message}}),
         };
         self.control.send("client.reply", reply);
+    }
+
+    async fn transfer_tab(&mut self, name: &str, args: &Value, source: &str, window: &str) -> rex_client::Result<()> {
+        // The order belongs to this one server. Never copy a tab to another
+        // host by rebuilding it from the programs it happens to be showing.
+        let to = transfer_destination(&self.order, source, name, args)
+            .ok_or_else(|| rex_client::Error::Protocol("Choose a different session on this host.".into()))?
+            .to_owned();
+        if !self.attached.contains(&to) {
+            self.attach(&to).await?;
+        }
+        self.control.call("session.transfer_window", json!({
+            "session_id": source, "window_id": window, "to_session_id": to, "focus": true,
+        })).await?;
+        self.refresh_view(source).await;
+        // The transferred blocks keep their IDs but the old session can no
+        // longer open streams, claim them or send them input.
+        self.refresh_view(&to).await;
+        let moved = self.views.get(&to).and_then(|v| window_of(v, window))
+            .iter().flat_map(Self::window_terminals).collect::<Vec<_>>();
+        for block in &moved {
+            self.streams.remove(block);
+            self.owned.remove(block);
+            self.retries.remove(block);
+            self.retry_pending.remove(block);
+        }
+        self.switch_to(&to).await?;
+        self.resync_sizes(moved).await;
+        Ok(())
     }
 
     async fn action(&mut self, name: &str, args: Value) -> rex_client::Result<()> {
@@ -1839,9 +2068,11 @@ impl State {
         // earlier move has landed (two quick shortcuts in a row, or a click
         // then a shortcut), so ask Rex rather than trust the last view.
         // Directional moves are relative to Rex's own focus already.
+        let transfer = matches!(name, "client.tab.move_to_session" | "client.tab.move_to_previous_session" | "client.tab.move_to_next_session");
         if !args["window_id"].is_string()
             && !args["block_id"].is_string()
-            && ((name.starts_with("pane.") && !name.starts_with("pane.focus")) || matches!(name, "client.close" | "client.tab.new"))
+            && ((name.starts_with("pane.") && !name.starts_with("pane.focus"))
+                || matches!(name, "client.close" | "client.tab.new" | "client.tab.close") || transfer)
         {
             self.fresh_view(&s).await;
         }
@@ -1883,6 +2114,30 @@ impl State {
             .map(str::to_string)
             .or(block_window)
             .or_else(|| self.views.get(&s).and_then(|v| v["active_window_id"].as_str().map(str::to_string)));
+        if transfer {
+            let window = active_window.as_deref().ok_or_else(|| rex_client::Error::Protocol("No tab to move.".into()))?;
+            return self.transfer_tab(name, &args, &s, window).await;
+        }
+        let (close_last, undo_secs) = {
+            let prefs = SESSION_OPTIONS.lock().unwrap();
+            (prefs.close_last, prefs.undo_secs)
+        };
+        let undo = |payload| close_payload(payload, self.control.server_revision(), undo_secs);
+        // Destroying an empty session after closing the last tab would
+        // discard its undo record. Close it as one undoable operation.
+        if close_last && matches!(name, "client.tab.close" | "pane.close" | "client.close")
+            && let Some(window) = active_window.as_deref()
+            && self.views.get(&s).and_then(|v| v["windows"].as_array()).is_some_and(|ws| ws.len() == 1)
+        {
+            let pane = if name == "client.tab.close" { None } else { focused.as_deref() };
+            let params = json!({"session_id": s});
+            if let Ok(list) = self.control.call("session.list_blocks", params.clone()).await
+                && closes_entire_session(&list, window, pane)
+            {
+                self.control.call("session.destroy", undo(params)).await?;
+                return Ok(());
+            }
+        }
         let acted_layer = focused
             .as_deref()
             .and_then(|b| self.views.get(&s).and_then(|v| layer_of(v, b)))
@@ -1892,9 +2147,14 @@ impl State {
         // its shell last reported (OSC 7), else its foreground program's.
         let pane_cwd = focused.as_deref().and_then(|b| self.blocks.get(b)).and_then(working_dir);
         let block_here = shell_block(self.local, pane_cwd);
+        let requested = if name.starts_with("pane.split") { split_ratio(&args)? } else { None };
         let split = |direction: &str, side: &str| {
-            json!({"session_id": s, "anchor_id": focused, "direction": direction, "side": side,
-                   "layout": block_here, "focus": true})
+            let mut payload = json!({"session_id": s, "anchor_id": focused, "direction": direction, "side": side,
+                                    "layout": block_here, "focus": true});
+            if let Some(ratio) = requested {
+                payload["ratio"] = ratio.into();
+            }
+            payload
         };
         let direction = args["direction"].as_str().unwrap_or_default().to_string();
         let name = match (name, direction.as_str()) {
@@ -1942,7 +2202,10 @@ impl State {
                 "pane.split.auto" => auto_across,
                 _ => false,
             };
-            if (across && cols < 2 * 12 + 3) || (!across && rows < 2 * 4 + 4) {
+            let ratio = requested.unwrap_or(0.5);
+            let smaller = ratio.min(1.0 - ratio);
+            let (available, minimum) = if across { (f64::from(cols) - 3.0, 12.0) } else { (f64::from(rows) - 4.0, 4.0) };
+            if available * smaller + 1e-9 < minimum {
                 return Err(rex_client::Error::Protocol(format!(
                     "the pane is too {} to split ({cols}x{rows})",
                     if across { "narrow" } else { "short" }
@@ -1968,7 +2231,7 @@ impl State {
                         if let Some(id) = b["block_id"].as_str()
                             && id != keep
                         {
-                            send("block.close", json!({"session_id": s, "block_id": id, "undoable": true}));
+                            send("block.close", undo(json!({"session_id": s, "block_id": id})));
                         }
                     }
                 }
@@ -1988,7 +2251,7 @@ impl State {
                         send("session.move_block", json!({"session_id": s, "block_id": dock, "anchor_block_id": block,
                                "direction": "horizontal", "side": "after"}));
                     }
-                    send("block.close", json!({"session_id": s, "block_id": block, "undoable": true}));
+                    send("block.close", undo(json!({"session_id": s, "block_id": block})));
                 }
             }
             "pane.zoom" => send("session.zoom_block", json!({"session_id": s, "block_id": focused})),
@@ -2112,12 +2375,8 @@ impl State {
                                 })
                         });
                     if let Some(layer) = target_layer {
-                        for (dir, before_id, after_id, ratio) in balanced_split_resizes(&layer["layout"]) {
-                            send(
-                                "session.resize_pane",
-                                json!({"session_id": s, "direction": dir, "before_block_id": before_id,
-                                       "after_block_id": after_id, "ratio": ratio}),
-                            );
+                        for resize in balanced_split_resizes(&layer["layout"]) {
+                            send("session.resize_pane", resize.payload(&s));
                         }
                     }
                 }
@@ -2167,7 +2426,7 @@ impl State {
             }
             "client.tab.close" => {
                 if let Some(ref w) = active_window {
-                    send("session.close_window", json!({"session_id": s, "window_id": w, "undoable": true}));
+                    send("session.close_window", undo(json!({"session_id": s, "window_id": w})));
                 }
             }
             "client.tab.close_others" => {
@@ -2177,7 +2436,7 @@ impl State {
                         if let Some(id) = w["window_id"].as_str()
                             && id != keep.as_str()
                         {
-                            send("session.close_window", json!({"session_id": s, "window_id": id, "undoable": true}));
+                            send("session.close_window", undo(json!({"session_id": s, "window_id": id})));
                         }
                     }
                 }
@@ -2223,7 +2482,7 @@ impl State {
                 let label = args["label"].as_str().map(str::to_string);
                 self.new_session(label.as_deref()).await?
             }
-            "session.close" => send("session.destroy", json!({"session_id": s, "undoable": true})),
+            "session.close" => send("session.destroy", undo(json!({"session_id": s}))),
             "session.rename" => {
                 if let Some(label) = args["label"].as_str() {
                     send("session.set_label", json!({"session_id": s, "label": label}));
@@ -2271,6 +2530,7 @@ impl State {
         // Awaited together, so their timeouts run side by side rather than
         // adding up; the first in request order that failed is reported.
         let mut failed = None;
+        let mut created_split = None;
         let waiting: Vec<_> = ops.into_iter().map(tokio::spawn).collect();
         for task in waiting {
             match task.await {
@@ -2279,6 +2539,9 @@ impl State {
                 }
                 Err(_) => {
                     failed.get_or_insert(rex_client::Error::Closed);
+                }
+                Ok(Ok(reply)) if requested.is_some() => {
+                    created_split = reply["split_ids"][0].as_str().map(str::to_owned);
                 }
                 Ok(Ok(_)) => {}
             }
@@ -2308,12 +2571,15 @@ impl State {
                         .or_else(|| layers.and_then(|ls| ls.iter().find(|l| l["kind"] == "tiled")).cloned()),
                 };
                 if let Some(layer) = target_layer {
-                    for (dir, before_id, after_id, ratio) in balanced_split_resizes(&layer["layout"]) {
-                        self.control.send(
-                            "session.resize_pane",
-                            json!({"session_id": s, "direction": dir, "before_block_id": before_id,
-                                   "after_block_id": after_id, "ratio": ratio}),
-                        );
+                    for resize in balanced_split_resizes(&layer["layout"]) {
+                        let payload = resize.payload(&s);
+                        if resize.overrides(created_split.as_deref(), requested) {
+                            if self.control.call("session.resize_pane", payload).await.is_ok() {
+                                let _ = self.inbox.send(HostInput::SplitBalanced { session: s.clone() });
+                            }
+                        } else {
+                            self.control.send("session.resize_pane", payload);
+                        }
                     }
                 }
             }
@@ -2365,6 +2631,56 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_format_follows_the_server_and_off_omits_the_hold() {
+        for rev in [23, 31, 32, 33, 41] {
+            let payload = json!({"session_id": "s", "window_id": "w"});
+            assert_eq!(close_payload(payload.clone(), rev, 0), payload);
+            let close = close_payload(payload, rev, 120);
+            assert_eq!(close["window_id"], "w");
+            if rev < 33 {
+                assert_eq!(close["undoable"], true);
+                assert!(close.get("undoable_for_secs").is_none());
+            } else {
+                assert_eq!(close["undoable_for_secs"], 120);
+                assert!(close.get("undoable").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn closing_last_tab_protects_detached_blocks_and_other_panes() {
+        let pane = json!({"block_id":"a", "window_id":"tab", "placement":"placed"});
+        let other = json!({"block_id":"b", "window_id":"tab", "placement":"placed"});
+        let single = json!({"blocks":[pane]});
+        let split = json!({"blocks":[pane, other]});
+        assert!(closes_entire_session(&single, "tab", Some("a")));
+        assert!(!closes_entire_session(&split, "tab", Some("a")));
+        assert!(closes_entire_session(&split, "tab", None));
+        assert!(!closes_entire_session(&split, "stale", None));
+        for list in [
+            json!({"blocks":[pane, {"block_id":"x","placement":"detached"}]}),
+            json!({"blocks":[pane, {"block_id":"x","window_id":"new","placement":"placed"}]}),
+            json!({"blocks":[]}), json!({}),
+        ] {
+            assert!(!closes_entire_session(&list, "tab", None));
+        }
+    }
+
+    #[test]
+    fn moving_tabs_only_targets_a_different_session_on_the_same_server() {
+        let order = ["a", "b", "c"].map(|s| (s.into(), String::new()));
+        let dest = |source, action, id| transfer_destination(&order, source, action, &json!({"to_session_id": id}));
+        assert_eq!(dest("a", "client.tab.move_to_previous_session", ""), Some("c"));
+        assert_eq!(dest("a", "client.tab.move_to_next_session", ""), Some("b"));
+        assert_eq!(dest("c", "client.tab.move_to_next_session", ""), Some("a"));
+        assert_eq!(dest("b", "client.tab.move_to_session", "c"), Some("c"));
+        assert_eq!(dest("a", "client.tab.move_to_session", "other-host"), None);
+        assert_eq!(dest("a", "client.tab.move_to_session", "a"), None);
+        assert_eq!(dest("stale", "client.tab.move_to_next_session", ""), None);
+        assert_eq!(transfer_destination(&order[..1], "a", "client.tab.move_to_next_session", &Value::Null), None);
+    }
 
     #[test]
     fn finds_a_panes_working_dir() {
@@ -2420,10 +2736,31 @@ mod tests {
         });
         let resizes = balanced_split_resizes(&layout);
         assert_eq!(resizes.len(), 1);
-        assert_eq!(resizes[0].0, "horizontal");
-        assert_eq!(resizes[0].1, "b1");
-        assert_eq!(resizes[0].2, "b2");
-        assert!((resizes[0].3 - (1.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(resizes[0].direction, "horizontal");
+        assert_eq!(resizes[0].before, "b1");
+        assert_eq!(resizes[0].after, "b2");
+        assert!((resizes[0].ratio - (1.0 / 3.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn autobalance_only_reports_a_changed_request_for_the_created_split() {
+        assert_eq!(split_ratio(&json!({})).unwrap(), None);
+        for ratio in [json!(null), json!("0.35"), json!(0), json!(1), json!(35)] {
+            assert!(split_ratio(&json!({ "ratio": ratio })).is_err());
+        }
+        let request = split_ratio(&json!({ "ratio": 0.35 })).unwrap();
+        let mut layout = json!({ "split": {
+            "split_id": "new", "direction": "vertical", "ratio": 0.35,
+            "before": {"block_id": "a"}, "after": {"block_id": "b"}
+        }});
+        let resizes = balanced_split_resizes(&layout);
+        assert_eq!(resizes.len(), 1);
+        assert!(resizes[0].overrides(Some("new"), request));
+        assert!(!resizes[0].overrides(Some("parent"), request));
+        assert!(!resizes[0].overrides(Some("new"), None));
+        assert!(!resizes[0].overrides(Some("new"), Some(0.4)));
+        layout["split"]["ratio"] = json!(0.5);
+        assert!(balanced_split_resizes(&layout).is_empty());
     }
 
     #[test]

@@ -72,7 +72,7 @@ function entries(sessions, blocks, includeIdle, isUnread) {
             if (!top || (top.record.state === "idle" && !includeIdle))
                 continue;
             out.push({
-                sessionId: s.session_id,
+                host: s.host, sessionId: s.session_id,
                 // The host first, so cutting a long name short keeps it.
                 sessionLabel: counts[s.label || "untitled"] > 1
                     ? (s.host_local ? "This Computer" : (s.host_label || "Remote host")) + " · " + (s.label || "untitled")

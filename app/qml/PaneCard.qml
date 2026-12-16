@@ -1,11 +1,12 @@
 import QtQuick
+import QtQuick.Controls.Basic as C
 import QtQuick.Window
 import LittleArms
 import "Actions.js" as Actions
 
 // One pane, drawn like Rex's. The focused pane is a card a shade lighter than
 // the window with a hairline edge; other panes fade into the window (surface,
-// content, both or neither, per the Fade Inactive Panes setting). The header
+// content, both or neither, per the Inactive Panes settings). The header
 // holds the program glyph, title and pane buttons, and dragging it moves the
 // pane: around the layout for tiled panes, freely for floating ones.
 Item {
@@ -21,7 +22,7 @@ Item {
     // it's unzoomed.
     readonly property bool filling: zoomed && floatingPane
     // Its menu is up and has the keyboard (Escape closes it, not the shell).
-    readonly property bool menuOpen: paneMenu.visible
+    readonly property bool menuOpen: paneMenu.visible || fileDrop.menuOpen
     // The terminal's grid, for checks that can't wait on Rex's copy.
     readonly property int cols: term.columns
     readonly property int rows: term.rows
@@ -51,15 +52,13 @@ Item {
     signal resizeReleased()
     signal resizeCanceled()
 
-    readonly property string fadeMode: Prefs.fadeInactivePanes || "surface"
     // With Fade Panes for Inactive Windows on, every pane fades while another
     // window has focus.
     readonly property bool lit: focused && (Window.active || !Prefs.usesInactivePaneStylesInInactiveWindows)
-    readonly property bool fadeSurface: !lit && !floatingPane && (fadeMode === "surface" || fadeMode === "both")
-    readonly property bool fadeContent: !lit && (fadeMode === "content" || fadeMode === "both")
-    readonly property string headerMode: Prefs.paneHeaderVisibility || "always"
+    readonly property real surfaceOpacity: lit ? 1 : Math.max(0, Math.min(1, Prefs.inactivePaneSurfaceOpacity))
+    readonly property string headerMode: Desktop.quick ? Prefs.quickToolbar : Prefs.paneHeaderVisibility || "always"
     readonly property bool headerShown: headerMode === "always" || floatingPane
-                                        || (headerMode === "hover" && hover.hovered)
+                                        || (headerMode === "hover" && (hover.hovered || term.copyMode))
     // Whether the header has its own strip above the terminal. A hover
     // header keeps the strip and only fades in, so hovering neither resizes
     // the terminal (and its PTY) nor covers its top rows.
@@ -67,11 +66,27 @@ Item {
     // The handle (glyph and a short title, about 90 px) plus the buttons
     // don't fit: the header goes compact.
     readonly property bool compactHeader: width < 8 + 90 + 8 + buttons.implicitWidth + 8
-    readonly property color surface: fadeSurface ? Style.t.chrome : Style.t.card
+    // Blend once against the window. Actual translucency would make a
+    // floating terminal unreadable when it overlaps another pane.
+    readonly property color surface: Qt.tint(Style.t.chrome, Qt.alpha(Style.t.card, surfaceOpacity))
 
     function takeFocus() { term.forceActiveFocus(); }
-    function scrollPages(pages) { term.scrollPages(pages); }
-    function scrollToBottom() { term.scrollToBottom(); }
+    function enterCopyMode() {
+        if (!term.enabled) return;
+        term.forceActiveFocus();
+        if (term.activeFocus) term.enterCopyMode();
+    }
+    function scroll(name, count) {
+        switch (name) {
+        case "client.scroll.top": term.scrollToTop(); break;
+        case "client.scroll.bottom":
+        case "client.scroll.to_bottom": term.scrollToBottom(); break;
+        case "client.scroll.lines": term.scrollLines(count); break;
+        case "client.scroll.pages": term.scrollPages(count); break;
+        case "client.scroll.page_up": term.scrollPages(-1); break;
+        case "client.scroll.page_down": term.scrollPages(1); break;
+        }
+    }
     function flashCopy() {
         if (Prefs.terminalCopyAnimation && !Style.reduceMotion)
             copyFlashAnim.restart();
@@ -127,6 +142,18 @@ Item {
         onHoveredChanged: if (hovered && Prefs.focusFollowsMouse && card.hoverFocus) card.requestFocus(card.blockId)
     }
 
+    PinchHandler {
+        target: null
+        enabled: Prefs.useTrackpadGestures && !card.inputHeld
+        property bool acted: false
+        onActiveChanged: acted = false
+        onScaleChanged: {
+            if (!active || acted || (card.zoomed ? activeScale > 0.8 : activeScale < 1.25)) return;
+            acted = true;
+            card.act("pane.zoom");
+        }
+    }
+
     readonly property bool multiFloating: floatingPane && outerEdges !== 15
     readonly property real tlRadius: !floatingPane || ((outerEdges & 3) === 3) ? Style.radius : 0
     readonly property real trRadius: !floatingPane || ((outerEdges & 6) === 6) ? Style.radius : 0
@@ -144,10 +171,16 @@ Item {
         border.width: Prefs.highlightFocusedPane && card.focused ? 2 : 1
         border.color: Prefs.highlightFocusedPane && card.focused ? Style.activeBorderColor
                     : card.floatingPane && !card.multiFloating ? Style.t.popoverBorder
-                    : card.fadeSurface ? Qt.tint(Style.t.chrome, Qt.alpha(Style.t.cardBorder, 0.35))
-                    : Style.t.cardBorder
+                    : Qt.tint(Style.t.chrome, Qt.alpha(Style.t.cardBorder, card.surfaceOpacity))
         Behavior on color { ColorAnimation { duration: Style.ms(140) } }
         Behavior on border.color { enabled: Prefs.activePaneBorderAnimation !== "instant"; ColorAnimation { duration: Style.ms(140) } }
+    }
+
+    FileDrop {
+        id: fileDrop
+        pane: card
+        anchors.fill: parent
+        z: 4
     }
 
     Item {
@@ -216,7 +249,7 @@ Item {
         ProgramIcon {
             id: headerIcon
             anchors.left: parent.left
-            anchors.leftMargin: 12
+            anchors.leftMargin: fileDrop.uploading ? 36 : 12
             anchors.verticalCenter: parent.verticalCenter
             program: card.info.program || ""
             title: card.info.title || ""
@@ -239,10 +272,12 @@ Item {
             anchors.leftMargin: 7
             width: Math.max(0, Math.min(implicitWidth, (card.compactHeader ? more.x : buttons.x) - 8 - x))
             anchors.verticalCenter: parent.verticalCenter
-            text: Actions.displayTitle(card.info) || "shell"
+            text: term.copyMode ? "Copy mode   ·   Shift or v to select   ·   Enter to copy   ·   Esc to exit"
+                                : Actions.displayTitle(card.info) || "shell"
             textFormat: Text.PlainText
             elide: Text.ElideRight
-            color: card.focused || (card.floatingPane && !card.multiFloating) ? Style.t.text : Style.t.textSecondary
+            color: term.copyMode ? Style.t.accentText
+                 : card.focused || (card.floatingPane && !card.multiFloating) ? Style.t.text : Style.t.textSecondary
             font.family: Style.uiFont
             font.pixelSize: 13
             font.weight: Font.Medium
@@ -302,6 +337,7 @@ Item {
     readonly property var claimedChords: {
         const m = {};
         for (const k in shortcutOverrides) {
+            if (k.startsWith("client.list.") || (Desktop.quick && !Actions.quickAction(k))) continue;
             const ck = Actions.chordKey(shortcutOverrides[k]);
             if (ck) m[ck] = k;
         }
@@ -397,6 +433,9 @@ Item {
         fontFamily: Style.monoFont
         fontSize: card.fontSize
         fontStyle: Prefs.terminalFontStyle
+        boldFace: Prefs.terminalBoldFace
+        italicFace: Prefs.terminalItalicFace
+        boldItalicFace: Prefs.terminalBoldItalicFace
         fontWeight: Prefs.terminalFontWeight
         lineHeightPercent: Prefs.terminalLineHeightPercent
         characterSpacing: Prefs.terminalCharacterSpacing
@@ -405,7 +444,11 @@ Item {
         fontSmoothing: Prefs.terminalFontSmoothing
         improveTextContrast: Prefs.terminalImproveTextContrast
         forceThemePalette: Prefs.terminalForceThemePalette
+        boldBright: Prefs.terminalBoldBright === "always" || Prefs.terminalBoldBright === Style.t.mode + "_themes"
         cursorStyle: Prefs.terminalCursorStyle
+        cursorThickness: Prefs.terminalCursorThickness
+        cursorRounded: Prefs.terminalCursorRounded
+        cursorSmooth: Prefs.terminalCursorSmooth && !Style.reduceMotion
         cursorBlinkSpeed: Prefs.terminalCursorBlinkSpeed
         cursorBlinkIntervalMs: Prefs.terminalCursorBlinkIntervalMs
         cursorStyleForced: Prefs.terminalCursorStyleForced
@@ -428,21 +471,30 @@ Item {
             : (Style.t.selection || Qt.alpha(Style.t.text, 0.25))
         active: card.focused
         interceptKeys: card.leaderActive
-        opacity: card.fadeContent ? 1 - Math.max(0, Math.min(0.9, Prefs.inactivePaneFadeStrength)) : 1
+        Keys.onShortcutOverride: event => { if (term.copyMode) event.accepted = true; }
+        opacity: card.lit ? 1 : Math.max(0.1, Math.min(1, Prefs.inactivePaneContentOpacity))
         Behavior on opacity { NumberAnimation { duration: Style.ms(140) } }
 
         onKeyInput: json => { Nav.engaged = true; Workspace.sendKey(card.blockId, json); }
         onTextInput: text => { Nav.engaged = true; Workspace.writeText(card.blockId, text); }
         onPaneText: text => Workspace.writeToBlock(card.blockId, text)
         onWheelInput: json => Workspace.blockEvent(card.blockId, "wheel", json)
-        onScrolled: Nav.engaged = true
+        onSideSwipe: (right, alt) => {
+            if (!Prefs.useTrackpadGestures || Prefs.sidebarSwipe !== (alt ? "option_swipe" : "swipe")) return;
+            if (Prefs.toolbarLayout === "left" || Prefs.toolbarLayout === "right")
+                Prefs.sidebarVisible = right === (Prefs.toolbarLayout === "left");
+        }
+        onScrolled: { Nav.engaged = true; scrollHint.restart(); }
         // A press is a click on this pane even when it already has the
         // keyboard: a request for another pane may still be on its way.
         onPressed: { Nav.engaged = true; card.requestFocus(card.blockId, true); Workspace.claimBlock(card.blockId); }
         onMouseInput: json => Workspace.blockEvent(card.blockId, "mouse", json)
         onFocusInput: json => Workspace.blockEvent(card.blockId, "focus", json)
         onPasteRequested: text => card.paste(text)
-        onLinkActivated: url => Workspace.openLink(card.blockId, url)
+        onLinkActivated: url => {
+            if (/^file:\/\//i.test(url)) Nav.openFile(url);
+            else Workspace.openLink(card.blockId, url);
+        }
         onCopied: card.flashCopy()
         onInterceptedKey: (text, key, modifiers) => card.leaderKey(text, key, modifiers)
         // Gaining the keyboard isn't asking for this pane: a popup closing
@@ -495,6 +547,45 @@ Item {
                 Workspace.resizeBlock(card.blockId, term.columns, term.rows,
                                       term.deviceCellWidth(), term.deviceCellHeight());
             }
+        }
+    }
+
+    // Output changes the thumb's size and location, but never flashes it.
+    Timer { id: scrollHint; interval: 400 }
+    C.ScrollBar {
+        anchors.right: parent.right
+        anchors.top: term.top
+        anchors.bottom: term.bottom
+        orientation: Qt.Vertical
+        width: 9
+        visible: term.scrollSize < 1
+        interactive: !term.copyMode
+        policy: Desktop.persistentScrollbars ? C.ScrollBar.AlwaysOn : C.ScrollBar.AsNeeded
+        palette.mid: Style.t.textSecondary
+        palette.dark: Style.t.text
+        size: term.scrollSize
+        position: term.scrollPosition
+        active: hovered || pressed || scrollHint.running || term.copyMode || term.scrollPosition + term.scrollSize < 0.999999
+        onPositionChanged: if (pressed && position !== term.scrollPosition) term.scrollToPosition(position)
+    }
+
+    Rectangle {
+        visible: term.copyMode && !card.headerReserved
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.margins: 6
+        color: Style.t.container
+        border.color: Style.t.popoverBorder
+        radius: Style.r(6)
+        width: copyLabel.implicitWidth + 16
+        height: 24
+        Text {
+            id: copyLabel
+            anchors.centerIn: parent
+            color: Style.t.accentText
+            font.family: Style.uiFont
+            font.pixelSize: 12
+            text: "Copy mode · Esc"
         }
     }
 

@@ -8,7 +8,7 @@ QtObject {
     readonly property var t: JSON.parse(Theme.tokensJson)
 
     readonly property bool hyprCorners: Prefs.cornerStyle === "hyprland"
-    readonly property bool compactPanes: Prefs.paneDensity === "compact"
+    readonly property bool compactPanes: (Desktop.quick && Prefs.quickPaneDensity !== "match" ? Prefs.quickPaneDensity : Prefs.paneDensity) === "compact"
     readonly property real radius: hyprCorners ? t.hyprRadius : (compactPanes ? Math.min(t.radius, 6) : t.radius)
     readonly property real gap: compactPanes ? 4 : 8
     readonly property string uiFont: t.uiFont

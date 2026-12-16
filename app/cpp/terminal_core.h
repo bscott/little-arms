@@ -70,6 +70,8 @@ private:
     void handleRexMessage(const QByteArray &json);
     void notify();
     void installCallbacks();
+    static void onPtyWrite(GhosttyTerminal, void *, const uint8_t *, size_t);
+    static void onClipboardRead(GhosttyTerminal, void *, const GhosttyClipboardRead *) {}
     static void onDesktopNotification(GhosttyTerminal, void *userdata, const GhosttyTerminalDesktopNotification *n);
 
     QString m_blockId;

@@ -17,7 +17,6 @@ Flickable {
     property string busy: ""
     property string error: ""
     property bool showServerInfo: false
-    property bool copiedRemote: false
     property bool copiedEndpoint: false
     readonly property bool missingServer: !!(host && host.missing)
 
@@ -82,7 +81,6 @@ Flickable {
         return tsState;
     }
 
-    Timer { id: remoteCopyTimer; interval: 1400; onTriggered: page.copiedRemote = false }
     Timer { id: endpointCopyTimer; interval: 1400; onTriggered: page.copiedEndpoint = false }
     TextEdit { id: clip; visible: false; function put(s) { text = s; selectAll(); copy(); } }
 
@@ -227,23 +225,7 @@ Flickable {
             }
         }
 
-        // Remote Address card (when Tailscale HTTPS address exists).
-        SettingGroup {
-            visible: !!page.ts && !!page.ts.https && !!page.ts.https.url
-            SettingRow {
-                title: "Remote Address"
-                desc: page.ts && page.ts.https ? (page.ts.https.url || "") : ""
-                SettingButton {
-                    text: page.copiedRemote ? "Copied" : "Copy"
-                    icon: page.copiedRemote ? "check" : "copy"
-                    onClicked: {
-                        clip.put(page.ts.https.url);
-                        page.copiedRemote = true;
-                        remoteCopyTimer.restart();
-                    }
-                }
-            }
-        }
+        Devices {}
 
         // Server Version section.
         SettingGroup {
@@ -267,7 +249,7 @@ Flickable {
         SettingGroup {
             title: "Tailscale"
             visible: !!page.ts
-            note: page.error ? page.error : ""
+            note: page.error || (Remote.tailscaleBlocked ? "Device policy restricts Tailscale on this computer." : "")
 
             SettingRow {
                 visible: !!page.ts && !!page.ts.account
@@ -288,6 +270,7 @@ Flickable {
                 problem: Remote.tailscaleError
                 SettingButton {
                     text: page.ts && page.ts.auth_url ? "Open Browser" : "Sign In…"
+                    enabled: !Remote.tailscaleBlocked
                     icon: "external-link"
                     primary: true
                     onClicked: page.ts && page.ts.auth_url ? Qt.openUrlExternally(page.ts.auth_url) : Remote.tailscaleSignIn()
@@ -298,7 +281,7 @@ Flickable {
                 desc: page.tsSummary() + (page.ts && page.ts.error ? "\n" + page.ts.error : "")
                 SettingSwitch {
                     checked: page.tsOn
-                    enabled: !page.busy
+                    enabled: !page.busy && (page.tsOn || !Remote.tailscaleBlocked)
                     onToggled: on => {
                         if (!on) page.tsCall("server.tailscale.disable", {}, "disable");
                         else page.tsCall("server.tailscale.enable",
@@ -317,7 +300,7 @@ Flickable {
                        : "Only the Tailscale user who signed this device in can connect.")
                 SettingSwitch {
                     checked: !(page.ts && page.ts.allow_tailnet_members)
-                    enabled: page.tsOn && !page.busy
+                    enabled: page.tsOn && !page.busy && !Remote.tailscaleBlocked
                     onToggled: on => page.tsCall("server.tailscale.enable", { allow_tailnet_members: !on }, "access")
                 }
             }
@@ -354,6 +337,7 @@ Flickable {
                     border.color: hostnameField.activeFocus ? Qt.alpha(Style.t.accent, 0.8) : Style.t.popoverBorder
                     TextInput {
                         id: hostnameField
+                        enabled: !Remote.tailscaleBlocked
                         anchors.fill: parent
                         anchors.leftMargin: 9
                         anchors.rightMargin: 9

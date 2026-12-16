@@ -24,8 +24,10 @@ Row {
         return Math.round(v * 1000) / 1000;
     }
     function display(v) {
+        if (unit === "s" && !v) return "Off";
+        if (unit === "s" && v % 60 === 0) return (v / 60) + " min";
         if (unit === "%") return Math.round(v * 100) + "%";
-        return Math.round(v) + (unit ? " " + unit : "");
+        return (stepSize > 0 && stepSize < 1 ? Math.round(v * 100) / 100 : Math.round(v)) + (unit ? " " + unit : "");
     }
 
     // Too narrow for the number and a usable track: the track keeps the

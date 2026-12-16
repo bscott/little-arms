@@ -9,6 +9,12 @@
 // `setting` shows the current value on the right like Rex's settings rows.
 var list = [
     { name: "client.palette.toggle", title: "Command Palette…", category: "App", keys: "Ctrl+Shift+P" },
+    { name: "client.list.next", title: "Select Next Row", category: "Lists", keys: "", listOnly: true },
+    { name: "client.list.previous", title: "Select Previous Row", category: "Lists", keys: "", listOnly: true },
+    { name: "client.key_hints.show", title: "Show Key Hints", category: "App", keys: "" },
+    { name: "client.quick_terminal.toggle", title: "Toggle Quick Terminal", category: "App", keys: "" },
+    { name: "client.window.new", title: "New Window", category: "App", keys: "" },
+    { name: "client.session.copy_link", title: "Copy Session Link", category: "Session", keys: "" },
     { name: "client.settings", title: "Settings…", category: "App", keys: "Ctrl+," },
     { name: "client.window.fullscreen.toggle", title: "Toggle Full Screen", category: "App", keys: "F11" },
 
@@ -31,6 +37,9 @@ var list = [
     { name: "client.tab.next", title: "Show Next Tab", category: "Tab", keys: "Ctrl+Tab" },
     { name: "client.tab.move.backward", title: "Move Tab Backward", category: "Tab", keys: "Ctrl+Shift+PgUp" },
     { name: "client.tab.move.forward", title: "Move Tab Forward", category: "Tab", keys: "Ctrl+Shift+PgDown" },
+    { name: "client.tab.move_to_session", title: "Move Tab to Session…", category: "Tab", keys: "", page: "move-tab", when: "transfer" },
+    { name: "client.tab.move_to_previous_session", title: "Move Tab to Previous Session", category: "Tab", keys: "", when: "transfer" },
+    { name: "client.tab.move_to_next_session", title: "Move Tab to Next Session", category: "Tab", keys: "", when: "transfer" },
 
     { name: "pane.split.right", title: "Split Right", category: "Pane", keys: "Ctrl+Shift+D" },
     { name: "pane.split.down", title: "Split Down", category: "Pane", keys: "Ctrl+Shift+E" },
@@ -51,6 +60,7 @@ var list = [
     { name: "pane.balance", title: "Balance Splits", category: "Pane", keys: "Ctrl+Alt+=" },
     { name: "pane.reset", title: "Reset Terminal", category: "Pane", keys: "" },
     { name: "pane.copy", title: "Copy", category: "Pane", keys: "Ctrl+Shift+C" },
+    { name: "pane.copy_mode.enter", title: "Enter Copy Mode", category: "Pane", keys: "Ctrl+Shift+X" },
     { name: "pane.paste", title: "Paste", category: "Pane", keys: "Ctrl+Shift+V" },
     { name: "pane.copy_id", title: "Copy Block ID", category: "Pane", keys: "" },
     { name: "pane.focus_next", title: "Focus Next Pane", category: "Pane", keys: "Alt+]" },
@@ -64,7 +74,11 @@ var list = [
     { name: "client.undo_close", title: "Undo Close", category: "Pane", keys: "Ctrl+Shift+Z" },
     { name: "client.scroll.page_up", title: "Scroll Page Up", category: "Pane", keys: "Shift+PgUp" },
     { name: "client.scroll.page_down", title: "Scroll Page Down", category: "Pane", keys: "Shift+PgDown" },
-    { name: "client.scroll.to_bottom", title: "Scroll to Bottom", category: "Pane", keys: "" },
+    { name: "client.scroll.lines", title: "Scroll by Lines", category: "Pane", keys: "" },
+    { name: "client.scroll.pages", title: "Scroll by Pages", category: "Pane", keys: "" },
+    { name: "client.scroll.top", title: "Scroll to Top", category: "Pane", keys: "" },
+    { name: "client.scroll.bottom", title: "Scroll to Bottom", category: "Pane", keys: "" },
+    { name: "client.setting.interface.active_panes.fade", title: "Fade Inactive Panes", category: "Settings", keys: "" },
 
     { name: "client.sidebar.toggle", title: "Toggle Sidebar", category: "View", keys: "Ctrl+Shift+/" },
     { name: "client.sidebar.activity.toggle", title: "Toggle Activity", category: "View", keys: "Ctrl+." },
@@ -80,7 +94,9 @@ var list = [
     { name: "client.theme.reload", title: "Reload Theme", category: "View", keys: "" },
 
     { name: "client.host.connect", title: "Connect to Host…", category: "Hosts", keys: "", page: "hosts" },
+    { name: "client.host.close_port_forward", title: "Close Port Forward…", category: "Hosts", keys: "", page: "forwards" },
     { name: "client.host.add", title: "Add Remote Host…", category: "Hosts", keys: "" },
+    { name: "client.pair_device", title: "Pair Device with QR Code…", category: "Hosts", keys: "" },
     { name: "client.host.reconnect", title: "Reconnect", category: "Hosts", keys: "", when: "away" },
     // `when` keeps a command out of the palette until it applies.
     { name: "server.tailscale.enable", title: "Turn On Tailscale", category: "Tailscale", keys: "", when: "tailscale-off" },
@@ -89,6 +105,36 @@ var list = [
     { name: "server.tailscale.disable", title: "Turn Off Tailscale", category: "Tailscale", keys: "", when: "tailscale-on" },
     { name: "server.tailscale.logout", title: "Sign Out of Tailscale", category: "Tailscale", keys: "", when: "tailscale-account" },
 ];
+
+// Keep Quick Terminal attached to its dedicated session.
+function quickAction(name) {
+    return !/^session\.(new|switch|next|previous|collapse|expand)/.test(name)
+        && !/^client\.(host\.connect|tab\.move_to_|sidebar\.(toggle|filter|activity\.toggle)|tab_style\.)/.test(name);
+}
+
+function listDirection(event, bindings) {
+    const chord = chordKey(chordFor(event.key, event.modifiers));
+    if (!chord) return 0;
+    for (const action of ["client.list.next", "client.list.previous"]) {
+        if (chordKey(bindings[action]) === chord) return action === "client.list.next" ? 1 : -1;
+    }
+    // Modal lists own the keyboard while the window's tab shortcuts are off.
+    if (chord === "ctrl+shift+tab" || (chord === "ctrl+tab" && event.key === Qt.Key_Backtab)) return -1;
+    if (chord === "ctrl+tab") return 1;
+    return 0;
+}
+
+// Ctrl+K retains its text-editing meaning when Vim navigation is disabled.
+function editList(event, field, vim) {
+    if (vim || event.modifiers !== Qt.ControlModifier || event.key !== Qt.Key_K) return false;
+    field.remove(field.cursorPosition, field.length);
+    event.accepted = true;
+    return true;
+}
+
+function synonyms(name) {
+    return name === "client.undo_close" ? "reopen last tab reopen last pane" : "";
+}
 
 // Normalize shortcut strings across display arrows, XKB shifted punctuation,
 // and Qt key aliases so override/conflict checks agree everywhere.
@@ -290,6 +336,7 @@ var leaderList = [
     { name: "pane.focus.down", key: "", label: "Focus pane down" },
     { name: "pane.focus.up", key: "", label: "Focus pane up" },
     { name: "pane.focus.right", key: "", label: "Focus pane right" },
+    { name: "client.key_hints.show", key: "", label: "Show hints" },
     { name: "client.tab.new", key: "c", label: "New tab" },
     { name: "client.tab.close", key: "k", label: "Close tab" },
     { name: "client.tab.rename", key: "r", label: "Rename tab" },
@@ -405,6 +452,7 @@ function tabTitle(window, blocks) {
         var entry = { name: r.action, title: r.paletteTitle || r.title, category: "Settings", keys: "" };
         if (r.control === "switch" || r.choices) entry.setting = r.key;
         if (r.choices) entry.page = "setting:" + r.key;
+        if (r.key === "undoCloseSeconds") entry.page = "undo-time";
         list.push(entry);
     }
 })();

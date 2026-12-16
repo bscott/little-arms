@@ -44,10 +44,12 @@ public:
     Q_INVOKABLE QStringList fontStyles(const QString &family) const;
 
     // Any thread.
+    static void clipboardRequest(const QString &blockId, const QString &connection, bool bell);
     static void terminalNotification(const QString &blockId, const QString &title, const QString &body);
 
 signals:
     void activated(const QString &sessionId, const QString &windowId);
+    void clipboardRequested(const QString &blockId, const QString &connection, bool bell);
     void terminalNotified(const QString &blockId, const QString &title, const QString &body);
 
 private:

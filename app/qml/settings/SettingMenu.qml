@@ -27,6 +27,7 @@ Rectangle {
         anchors.leftMargin: 10
         anchors.verticalCenter: parent.verticalCenter
         text: control.currentTitle
+        textFormat: Text.PlainText
         color: Style.t.text
         font.family: Style.uiFont
         font.pixelSize: 12

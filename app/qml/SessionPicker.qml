@@ -62,7 +62,7 @@ C.Popup {
         }
         current = index;
     }
-    function keyAt(i) { return i < shown.length ? shown[i].session_id : i === shown.length ? "::new" : "::host"; }
+    function keyAt(i) { return i < shown.length ? shown[i].host + "/" + shown[i].session_id : i === shown.length ? "::new" : "::host"; }
     onCurrentChanged: currentKey = keyAt(current)
     // Recompute matching sessions. User edits to the filter reset selection
     // to the top match (so backspacing back to an existing session picks it,
@@ -79,7 +79,7 @@ C.Popup {
             return;
         }
         const i = currentKey === "::new" ? shown.length : currentKey === "::host" ? shown.length + 1
-                : shown.findIndex(s => s.session_id === currentKey);
+                : shown.findIndex((s, index) => keyAt(index) === currentKey);
         // Gone: the nearest session, or Create when nothing matches.
         current = i >= 0 ? i : shown.length ? Math.min(current, shown.length - 1) : 0;
         currentKey = keyAt(current);
@@ -140,7 +140,7 @@ C.Popup {
         field.text = "";
         suppressFilter = false;
         rebuildShown(false);
-        current = Math.max(0, shown.findIndex(s => s.session_id === currentSessionId));
+        current = Math.max(0, shown.findIndex(s => s.host === Workspace.hostKey && s.session_id === currentSessionId));
         currentKey = keyAt(current);
         open();
         field.forceActiveFocus();
@@ -149,9 +149,13 @@ C.Popup {
         Qt.callLater(() => { if (current < shown.length) list.reveal(current); });
     }
 
+    function moveSelection(delta) {
+        lockPointer();
+        current = Math.max(0, Math.min(rowCount - 1, current + delta));
+    }
     function activate(i) {
         if (i < shown.length) {
-            Nav.switchSession(shown[i].session_id);
+            Nav.switchSession(shown[i].session_id, shown[i].host);
         } else if (i === shown.length) {
             Nav.run("session.new", field.text ? { label: field.text } : {});
         } else if (i === shown.length + 1) {
@@ -200,7 +204,13 @@ C.Popup {
                 clip: true
                 onTextChanged: if (!picker.suppressFilter) picker.rebuildShown(true)
                 Text { visible: !field.text; text: "Filter or create…"; color: Style.t.textPlaceholder; font: field.font }
+                Keys.onShortcutOverride: event => {
+                    if (Actions.listDirection(event, Nav.listBindings)) event.accepted = true;
+                }
                 Keys.onPressed: event => {
+                    const move = Actions.listDirection(event, Nav.listBindings);
+                    if (move) { picker.moveSelection(move); event.accepted = true; return; }
+                    if (Actions.editList(event, field, Prefs.vimMotionsInSearch)) return;
                     const mods = event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier | Qt.MetaModifier);
                     // Escape closes the picker (its close policy); its repeats
                     // mustn't reach the terminal behind.
@@ -291,7 +301,7 @@ C.Popup {
                 radius: Style.r(6)
                 color: picker.current === index ? Style.t.accent : "transparent"
                 readonly property color fg: picker.current === index ? Style.t.onAccent : Style.t.text
-                Icon { visible: srow.modelData.session_id === picker.currentSessionId; name: "check"; size: 14; stroke: 2.4
+                Icon { visible: srow.modelData.host === Workspace.hostKey && srow.modelData.session_id === picker.currentSessionId; name: "check"; size: 14; stroke: 2.4
                        color: srow.fg; anchors.left: parent.left; anchors.leftMargin: 8; anchors.verticalCenter: parent.verticalCenter }
                 Text {
                     anchors.left: parent.left

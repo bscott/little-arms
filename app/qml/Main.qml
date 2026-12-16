@@ -9,13 +9,49 @@ Window {
     id: root
     width: 1280
     height: 800
+    opacity: Desktop.quick ? Prefs.quickOpacity : active ? Prefs.windowOpacity : Prefs.inactiveWindowOpacity
+    flags: Desktop.quick ? Qt.Window | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint : Qt.Window
+    property string startedQuickHost: ""
+    function dismissQuick() {
+        // Without a session bus a hidden window could never be reached again.
+        if (Desktop.canHide()) hide();
+        else close();
+    }
+    function showQuick() {
+        // Settings can change in the workspace while this process is hidden.
+        Prefs.sync();
+        if (Prefs.value("quickHost", "local") !== startedQuickHost) {
+            if (Desktop.restartQuick()) { Qt.quit(); return; }
+            linkNotice.failure("Couldn’t restart Quick Terminal on the new host.");
+        }
+        // A change from the workspace can turn cached booleans into INI strings.
+        const hideOnBlur = Prefs.value("quickHideOnBlur", Prefs.quickHideOnBlur);
+        Prefs.quickHideOnBlur = hideOnBlur === true || String(hideOnBlur).toLowerCase() === "true";
+        for (const key of ["quickDisplay", "quickEdge", "quickWidth", "quickHeight", "quickOpacity",
+                           "quickPaneDensity", "quickToolbar"])
+            Prefs[key] = Prefs.value(key, Prefs[key]);
+        placeQuick();
+        show();
+        raise();
+        requestActivate();
+        refocus();
+    }
+    function placeQuick() {
+        if (!Desktop.quick) return;
+        const area = Desktop.displayArea(Prefs.quickDisplay === "pointer");
+        width = Math.max(minimumWidth, Math.round(area.width * Prefs.quickWidth));
+        height = Math.max(minimumHeight, Math.round(area.height * Prefs.quickHeight));
+        x = area.x + (Prefs.quickEdge === "left" ? 0 : Prefs.quickEdge === "right" ? area.width - width : (area.width - width) / 2);
+        y = area.y + (Prefs.quickEdge === "top" ? 0 : Prefs.quickEdge === "bottom" ? area.height - height : (area.height - height) / 2);
+    }
     // Room for the sidebar at its narrowest and a usable terminal beside it.
     minimumWidth: 480
     minimumHeight: 320
-    visible: true
-    title: sessionLabel ? sessionLabel + " · Little Arms" : "Little Arms"
+    visible: false
+    title: Desktop.quick ? "Quick Terminal · Little Arms" : sessionLabel ? sessionLabel + " · Little Arms" : "Little Arms"
     color: Style.t.chrome
     onClosing: close => {
+        if (!Desktop.quick) Prefs.restoreFullscreen = visibility === Window.FullScreen;
         // Closing via the WM while a `-e` launch failed or never reached Rex
         // exits 1, matching Close / Escape / Enter. Rejecting the default close
         // keeps Qt's quitOnLastWindowClosed from overwriting exit code 1 with 0.
@@ -33,15 +69,16 @@ Window {
     readonly property var sessions: Workspace.sessionsJson ? JSON.parse(Workspace.sessionsJson) : []
     readonly property string sessionLabel: {
         for (const s of sessions)
-            if (s.session_id === Workspace.sessionId) return s.label || "untitled";
+            if (s.host === Workspace.hostKey && s.session_id === Workspace.sessionId) return s.label || "untitled";
         return view && view.label ? view.label : "";
     }
 
     // Rex's toolbar layouts and visibility behavior.
-    readonly property string layoutMode: Prefs.toolbarLayout
+    readonly property string layoutMode: Desktop.quick ? "above" : Prefs.toolbarLayout
+    readonly property string toolbarMode: Desktop.quick ? Prefs.quickToolbar : Prefs.toolbarBehavior
     readonly property bool vertical: layoutMode === "left" || layoutMode === "right"
-    readonly property bool toolbarHidden: Prefs.toolbarBehavior === "hidden"
-    readonly property bool toolbarHoverMode: Prefs.toolbarBehavior === "hover"
+    readonly property bool toolbarHidden: toolbarMode === "hidden"
+    readonly property bool toolbarHoverMode: toolbarMode === "hover"
     property bool toolbarHovered: false
     property bool toolbarRevealed: false
     readonly property bool toolbarHoverPinned: sidebar.pointerHovered || topBar.pointerHovered
@@ -61,9 +98,9 @@ Window {
     readonly property bool canNavBack: navIndex > 0
     readonly property bool canNavForward: navIndex >= 0 && navIndex < navHistory.length - 1
     Timer { id: navJumpReset; interval: 250; onTriggered: root.navJumping = false }
-    function blockExists(sessionId, windowId, blockId) {
+    function blockExists(host, sessionId, windowId, blockId) {
         for (const s of sessions) {
-            if (s.session_id !== sessionId) continue;
+            if (s.host !== host || s.session_id !== sessionId) continue;
             for (const w of s.windows || []) {
                 if (w.window_id !== windowId) continue;
                 if ((w.block_ids || []).indexOf(blockId) >= 0 || w.focused_block_id === blockId)
@@ -78,9 +115,9 @@ Window {
         let newIndex = -1;
         for (let i = 0; i < navHistory.length; i++) {
             const e = navHistory[i];
-            if (!blockExists(e.sessionId, e.windowId, e.blockId)) continue;
+            if (!blockExists(e.host, e.sessionId, e.windowId, e.blockId)) continue;
             const prev = kept.length ? kept[kept.length - 1] : null;
-            if (prev && prev.sessionId === e.sessionId && prev.windowId === e.windowId && prev.blockId === e.blockId) {
+            if (prev && prev.host === e.host && prev.sessionId === e.sessionId && prev.windowId === e.windowId && prev.blockId === e.blockId) {
                 if (i <= navIndex) newIndex = kept.length - 1;
                 continue;
             }
@@ -92,16 +129,69 @@ Window {
             navIndex = kept.length ? Math.max(0, Math.min(newIndex, kept.length - 1)) : -1;
         }
     }
-    onSessionsChanged: Qt.callLater(pruneNavHistory)
+    onSessionsChanged: { Qt.callLater(pruneNavHistory); Qt.callLater(openLinkedSession); }
+    property string pendingSessionLink: ""
+    function sessionLink(id, hostKey) {
+        const key = hostKey || (id === Workspace.sessionId ? Workspace.hostKey : "");
+        const s = sessions.find(s => s.session_id === id && (!key || s.host === key));
+        if (!s) return "";
+        const host = Remote.host(s.host);
+        const server = host && host.status && host.status.host_id;
+        return "rex://session/" + encodeURIComponent(id) + (server ? "?host=" + encodeURIComponent(server) : "");
+    }
+    function receiveLink(url) {
+        if (!url || Desktop.quick) return;
+        pendingSessionLink = url;
+        linkTimeout.restart();
+        openLinkedSession();
+    }
+    function openLinkedSession() {
+        if (!pendingSessionLink) return;
+        const match = /^rex:\/\/session\/((?:session(?::|%3a))?[0-9a-f-]+)(?:\?host=([0-9a-f-]+))?$/i.exec(pendingSessionLink);
+        if (!match) {
+            linkTimeout.stop();
+            pendingSessionLink = "";
+            linkNotice.failure("Unsupported Rex link.");
+            return;
+        }
+        const raw = decodeURIComponent(match[1]).toLowerCase();
+        const id = raw.startsWith("session:") ? raw : "session:" + raw;
+        const s = sessions.find(s => {
+            const host = Remote.host(s.host);
+            return s.session_id === id && host && host.state === "online"
+                && (!match[2] || (host.status && host.status.host_id === match[2].toLowerCase()));
+        });
+        if (!s) return;
+        pendingSessionLink = "";
+        linkTimeout.stop();
+        if (Workspace.sessionId !== id || Workspace.hostKey !== s.host) Nav.switchSession(id, s.host);
+        if (!visible || visibility === Window.Minimized) showNormal();
+        raise(); requestActivate();
+    }
+    Timer {
+        id: linkTimeout; interval: 10000
+        onTriggered: {
+            root.pendingSessionLink = "";
+            linkNotice.failure("Session unavailable on connected hosts.");
+        }
+    }
+    Connections {
+        target: Desktop
+        function onActivateLink(url) { root.receiveLink(url); }
+        function onToggleRequested() {
+            if (root.visible) root.dismissQuick();
+            else root.showQuick();
+        }
+    }
     function recordNavFocus() {
         if (navJumping || !Workspace.sessionId || !view || !view.active_window_id) return;
         const blockId = panes.focusedBlockId || "";
         if (!blockId) return;
         const cur = navIndex >= 0 && navIndex < navHistory.length ? navHistory[navIndex] : null;
-        if (cur && cur.sessionId === Workspace.sessionId && cur.windowId === view.active_window_id && cur.blockId === blockId)
+        if (cur && cur.host === Workspace.hostKey && cur.sessionId === Workspace.sessionId && cur.windowId === view.active_window_id && cur.blockId === blockId)
             return;
         const next = navHistory.slice(0, navIndex + 1);
-        next.push({ sessionId: Workspace.sessionId, windowId: view.active_window_id, blockId: blockId });
+        next.push({ host: Workspace.hostKey, sessionId: Workspace.sessionId, windowId: view.active_window_id, blockId: blockId });
         if (next.length > 50) next.shift();
         navHistory = next;
         navIndex = next.length - 1;
@@ -109,17 +199,17 @@ Window {
     function jumpNav(idx) {
         if (idx < 0 || idx >= navHistory.length) return;
         const entry = navHistory[idx];
-        if (!blockExists(entry.sessionId, entry.windowId, entry.blockId)) {
+        if (!blockExists(entry.host, entry.sessionId, entry.windowId, entry.blockId)) {
             pruneNavHistory();
             return;
         }
         navJumping = true;
         navIndex = idx;
         navJumpReset.restart();
-        if (entry.sessionId !== Workspace.sessionId || !view || entry.windowId !== view.active_window_id)
-            Nav.focusWindow(entry.sessionId, entry.windowId);
+        if (entry.host !== Workspace.hostKey || entry.sessionId !== Workspace.sessionId || !view || entry.windowId !== view.active_window_id)
+            Nav.focusWindow(entry.sessionId, entry.windowId, entry.host);
         if (entry.blockId) {
-            if (entry.sessionId === Workspace.sessionId && view && entry.windowId === view.active_window_id)
+            if (entry.host === Workspace.hostKey && entry.sessionId === Workspace.sessionId && view && entry.windowId === view.active_window_id)
                 panes.requestFocus(entry.blockId, true);
             else
                 Workspace.focusBlock(entry.blockId);
@@ -141,6 +231,7 @@ Window {
     readonly property var claimedChords: {
         const m = {};
         for (const k in shortcutOverrides) {
+            if (k.startsWith("client.list.") || (Desktop.quick && !Actions.quickAction(k))) continue;
             for (const seq of Actions.expandShortcut(shortcutOverrides[k])) {
                 const ck = Actions.chordKey(seq);
                 if (ck) m[ck] = k;
@@ -167,7 +258,7 @@ Window {
         "client.tab.move.backward": true, "client.tab.move.forward": true,
         "pane.close": true, "pane.split.right": true, "pane.split.down": true, "pane.split.left": true,
         "pane.split.up": true, "pane.split.auto": true, "pane.zoom": true, "pane.balance": true,
-        "client.undo_close": true, "pane.copy": true, "pane.paste": true,
+        "client.undo_close": true, "pane.copy": true, "pane.copy_mode.enter": true, "pane.paste": true,
         "pane.float": true, "pane.new_floating": true, "pane.minimize_floating": true, "pane.minimize_all_floating": true,
         "pane.move.left": true, "pane.move.right": true, "pane.move.up": true, "pane.move.down": true,
         "pane.focus.left": true, "pane.focus.right": true, "pane.focus.up": true, "pane.focus.down": true,
@@ -179,6 +270,7 @@ Window {
         "client.font.increase": true, "client.font.decrease": true, "client.font.reset": true
     })
     function sequencesFor(actionName, defaults) {
+        if (Desktop.quick && !Actions.quickAction(actionName)) return [];
         if (Object.prototype.hasOwnProperty.call(shortcutOverrides, actionName)) {
             const v = shortcutOverrides[actionName];
             return v ? Actions.expandShortcut(v) : [];
@@ -214,6 +306,78 @@ Window {
 
     property string pendingExternalLink: ""
     property string pendingExternalScheme: ""
+    property var pendingLinkDecision: null
+    property string pendingFileHost: ""
+    Timer {
+        id: linkDeadline
+        interval: 15000
+        onTriggered: root.cancelPendingExternalLink()
+    }
+    function requestedLink(hostKey, request, remote) {
+        const args = request.args || {};
+        const url = args.url;
+        const initial = Remote.host(hostKey);
+        const current = () => {
+            const h = Remote.host(hostKey);
+            return h && h.connection === request.connection && h.state === "online";
+        };
+        function finish(message) {
+            if (message) linkNotice.failure(message);
+            if (!current() || !request.call_id) return;
+            const payload = message ? { error: { code: "refused", message: message } } : { result: null };
+            payload.call_id = request.call_id;
+            Workspace.callHost(hostKey, "client.reply", JSON.stringify(payload));
+        }
+        if (!initial || !current()) { finish("The host connection changed."); return; }
+        const match = typeof url === "string" && url.match(/^([a-z][a-z0-9+.-]*):/i);
+        if (!match || url.length > 16384 || /[\x00-\x1f\x7f]/.test(url)) {
+            finish("Expected an absolute URL.");
+            return;
+        }
+        const scheme = match[1].toLowerCase();
+        const custom = !isStandardScheme(scheme) && !isTrustedScheme(scheme);
+        if (custom && Prefs.terminalCustomSchemeLinks === "never") {
+            finish("Links to other applications are disabled.");
+            return;
+        }
+        function approved(ok) {
+            if (!ok || (remote && !Prefs.remoteControl) || !current()) {
+                finish("Link request declined.");
+                return;
+            }
+            Remote.request(hostKey, "little_arms.open", {
+                url: url, session: request.session_id, connection: request.connection,
+                forward: args.forward, confirmed: scheme === "file"
+            }, (success, result) => {
+                function stopCallback() {
+                    if (success && result.callback_id)
+                        Remote.request(hostKey, "little_arms.stop_forward", { id: result.callback_id, connection: request.connection });
+                }
+                if (!current() || (remote && !Prefs.remoteControl)) {
+                    stopCallback();
+                    finish("Link request expired.");
+                    return;
+                }
+                if (!success) { finish(Remote.errorText(result)); return; }
+                const destination = result.file ? "file://" + result.file.split("/").map(x => encodeURIComponent(x)).join("/") : result.url;
+                if (!Qt.openUrlExternally(destination)) { stopCallback(); finish("The desktop couldn't open the link."); return; }
+                const label = Remote.hostName(initial);
+                if (result.callback)
+                    linkNotice.show(false, "Forwarding " + result.callback + " for sign-in on " + label, "Sign-in", "");
+                else if (result.forwarded)
+                    linkNotice.forwarded(label, url, destination);
+                finish("");
+            });
+        }
+        if (scheme === "file" || (custom && Prefs.terminalCustomSchemeLinks === "ask")) {
+            if (pendingExternalLink || modalOpen) { finish("Another dialog is open."); return; }
+            pendingFileHost = initial.local_files ? "" : initial.local ? "the Rex server" : Remote.hostName(initial);
+            pendingLinkDecision = { remote: remote, respond: approved };
+            pendingExternalScheme = scheme;
+            pendingExternalLink = url;
+            linkDeadline.restart();
+        } else approved(true);
+    }
     function isStandardScheme(scheme) {
         return scheme === "http" || scheme === "https" || scheme === "mailto" || scheme === "file" || scheme === "";
     }
@@ -246,15 +410,15 @@ Window {
     // pointer and the workspace shortcuts stay quiet.
     // The picker counts from the moment it starts opening (`visible`), not
     // once its animation ends (`opened`): it has the keyboard by then.
-    readonly property bool modalOpen: commandPalette.open || settingsWindow.open || hostSheet.open || sessionPicker.visible
+    readonly property bool modalOpen: sshPrompt.visible || !!readPrompt.request || commandPalette.open || settingsWindow.open || hostSheet.open || sessionPicker.visible
                                       || pasteConfirm.open || launchErrorOpen || pendingExternalLink !== ""
                                       || switchPending
     // Shortcuts wait too while the leader waits for its key, which goes to
     // the leader instead (a chord with Ctrl or Alt just ends it), or while a
     // context menu handles its own shortcuts.
-    readonly property bool shortcutsOff: modalOpen || leaderActive || Nav.openMenus > 0
+    readonly property bool shortcutsOff: modalOpen || leaderActive || Nav.openMenus > 0 || (terminalFocused && activeFocusItem.copyMode)
     // The full-window overlays also take the pointer off the panes.
-    readonly property bool overlayOpen: commandPalette.open || settingsWindow.open || hostSheet.open || launchErrorOpen || pendingExternalLink !== ""
+    readonly property bool overlayOpen: !!readPrompt.request || sshPrompt.visible || commandPalette.open || settingsWindow.open || hostSheet.open || launchErrorOpen || pendingExternalLink !== ""
     // The keyboard is in a terminal (not the sidebar filter or a field),
     // so terminal paste and program clipboard writes apply.
     readonly property bool terminalFocused: activeFocusItem instanceof TerminalItem
@@ -302,15 +466,15 @@ Window {
     Timer { id: parkTimeout; onTriggered: root.endSwitch() }
     // Moves between panes in the tab on screen need no hold: keys go to
     // the session's focused pane as Rex has it, in order behind the move.
-    function parkKeyboard(sessionId, windowId) {
+    function parkKeyboard(sessionId, windowId, host) {
         Nav.engaged = true;
         const s = Workspace.sessionId, w = view ? view.active_window_id : "";
         const prev = pendingSwitch;
         // Already there: nothing to wait for. Unless another move is still
         // on its way: then this one, back here, is the target now.
-        if (!prev && (windowId ? (sessionId === s && windowId === w) : (sessionId !== "" && sessionId === s))) return;
+        if (!prev && (!host || host === Workspace.hostKey) && sessionId && sessionId === s && (!windowId || windowId === w)) return;
         const f = root.activeFocusItem;
-        pendingSwitch = { session: sessionId, window: windowId, fromSession: s, fromWindow: w,
+        pendingSwitch = { session: sessionId, window: windowId, host: host, fromHost: Workspace.hostKey, fromSession: s, fromWindow: w,
                           restore: prev ? prev.restore
                                  : f && !root.terminalFocused && f !== root.contentItem ? f : null };
         keyPark.forceActiveFocus();
@@ -319,14 +483,15 @@ Window {
     }
     function checkSwitch() {
         const p = pendingSwitch;
-        if (!p) return;
+        if (!p || (p.host && p.host !== Workspace.hostKey)) return;
         const s = Workspace.sessionId, w = view ? view.active_window_id : "";
-        // Arrived: the requested tab, or for an unknown target any other tab,
-        // and in every case a real one (a session's view can be empty for a
-        // moment while it loads).
-        const arrived = w !== "" && (p.window ? (s === p.session && w === p.window)
+        // A loaded session can legitimately have no tabs. A missing view
+        // during a switch must still leave the keyboard parked.
+        const changedSession = s !== p.fromSession || Workspace.hostKey !== p.fromHost;
+        const loaded = !!w || (view && view.session_id === s && changedSession && !(view.windows || []).length);
+        const arrived = loaded && (p.window ? (s === p.session && w === p.window)
                       : p.session ? s === p.session
-                      : (s !== p.fromSession || w !== p.fromWindow));
+                      : (changedSession || w !== p.fromWindow));
         if (arrived) endSwitch();
     }
     function endSwitch() {
@@ -362,11 +527,21 @@ Window {
     Binding { target: Nav; property: "pending"; value: root.switchPending }
     Connections {
         target: Nav
-        function onSwitching(sessionId, windowId) { topBar.closeActivity(); root.parkKeyboard(sessionId, windowId); }
+        function onSwitching(sessionId, windowId, host) {
+            root.pendingSessionLink = "";
+            linkTimeout.stop();
+            topBar.closeActivity();
+            root.parkKeyboard(sessionId, windowId, host);
+        }
+        function onOpenFile(url) {
+            root.requestedLink(Workspace.hostKey, { args: { url: url }, connection: Workspace.hostConnection, session_id: Workspace.sessionId }, false);
+        }
         function onActionRequested(name, args) { root.run(name, args); }
         function onKeyHeld(key, scan) { clipboardProbe.swallowHeldKey(key, scan); }
     }
     function refocus() {
+        if (sshPrompt.visible) { sshPrompt.forceActiveFocus(); return; }
+        if (readPrompt.request) { readPrompt.forceActiveFocus(); return; }
         if (launchErrorOpen) { launchErrorCard.forceActiveFocus(); return; }
         if (pendingExternalLink !== "") { linkConfirmCard.forceActiveFocus(); return; }
         if (pasteConfirm.open) { pasteConfirm.refocus(); return; }
@@ -377,14 +552,28 @@ Window {
     }
     property bool leaderActive: false
 
+    function applySessionOptions() {
+        Workspace.setSessionOptions(Prefs.lastTabBehavior === "close_session",
+                                    Prefs.undoCloseSeconds, Prefs.terminalDefaultFolder);
+    }
     Component.onCompleted: {
+        if (Desktop.routeLaunch()) { Qt.callLater(Qt.quit); return; }
+        if (Desktop.quick) startedQuickHost = Prefs.quickHost || "local";
+        root.placeQuick();
+        if (!Desktop.quick && Prefs.restoreFullscreen) root.showFullScreen();
+        else root.show();
+        Prefs.importPaneFade();
         root.syncTheme();
-        Workspace.setRemoteControl(Prefs.remoteControl);
+        Workspace.setRemoteControl(!Desktop.quick && Prefs.remoteControl);
         Workspace.setAutobalanceSplits(Prefs.autobalanceSplits);
         Workspace.setStartupCommand(Prefs.terminalStartupCommand);
+        applySessionOptions();
         Workspace.setSshAgent(Prefs.sshAgentChoice, Prefs.sshAgentCustomPath);
         Actions.preferGenerated = Prefs.prefersGeneratedTitles;
-        Workspace.start(Prefs.lastSessionId, Prefs.clientLabel || "");
+        Workspace.start(Desktop.quick ? Prefs.quickSessionId : Desktop.link ? "" : Prefs.lastSessionId,
+                        Desktop.quick ? "quick-terminal" : Prefs.clientLabel || "",
+                        startedQuickHost, !Desktop.quick && !!Desktop.link);
+        if (Desktop.link) root.receiveLink(Desktop.link);
         Workspace.setTerminalTheme(JSON.stringify(Style.t.terminalTheme));
     }
     Connections {
@@ -393,9 +582,12 @@ Window {
     }
     Connections {
         target: Prefs
-        function onRemoteControlChanged() { Workspace.setRemoteControl(Prefs.remoteControl); }
+        function onRemoteControlChanged() { Workspace.setRemoteControl(!Desktop.quick && Prefs.remoteControl); }
         function onAutobalanceSplitsChanged() { Workspace.setAutobalanceSplits(Prefs.autobalanceSplits); }
         function onTerminalStartupCommandChanged() { Workspace.setStartupCommand(Prefs.terminalStartupCommand); }
+        function onLastTabBehaviorChanged() { root.applySessionOptions(); }
+        function onUndoCloseSecondsChanged() { root.applySessionOptions(); }
+        function onTerminalDefaultFolderChanged() { root.applySessionOptions(); }
         function onThemeSourceChanged() { root.syncTheme(); }
         function onColorSchemeChanged() { root.syncTheme(); }
         function onLightThemeIdChanged() { root.syncTheme(); }
@@ -409,7 +601,11 @@ Window {
             Actions.preferGenerated = Prefs.prefersGeneratedTitles;
             root.titleRevision++;
         }
-        function onClientLabelChanged() { Workspace.call("client.set_label", JSON.stringify({ label: Prefs.clientLabel })); }
+        function onClientLabelChanged() { if (!Desktop.quick) Workspace.call("client.set_label", JSON.stringify({ label: Prefs.clientLabel })); }
+        function onQuickWidthChanged() { root.placeQuick(); }
+        function onQuickHeightChanged() { root.placeQuick(); }
+        function onQuickDisplayChanged() { root.placeQuick(); }
+        function onQuickEdgeChanged() { root.placeQuick(); }
         function onToolbarBehaviorChanged() { root.toolbarRevealed = false; }
     }
     Connections {
@@ -418,11 +614,29 @@ Window {
         // coming up: only once the user uses what's shown.
         function onSessionIdChanged() {
             root.checkImageTarget();
-            if (Workspace.sessionId && Nav.engaged) Prefs.lastSessionId = Workspace.sessionId;
+            if (Desktop.quick) {
+                if (Workspace.sessionId) {
+                    Prefs.quickSessionId = Workspace.sessionId;
+                    Prefs.sync();
+                }
+                else if (Prefs.quickSessionId && Workspace.status === "connected") Qt.quit();
+            } else if (Workspace.sessionId && Nav.engaged) Prefs.lastSessionId = Workspace.sessionId;
         }
-        function onHostKeyChanged() { root.checkImageTarget(); }
+        function onHostKeyChanged() { root.checkImageTarget(); if (root.switchPending) Qt.callLater(root.checkSwitch); }
         function onHostConnectionChanged() { root.checkImageTarget(); }
+        function onSshPrompt(id, host, message, question) { sshPrompt.update(id, host, message, question); }
+        function onSshRetry(key, message) { sshPrompt.update("retry-" + key, Remote.hostName(Remote.host(key)) || key, message, "", key); }
         function onPerformRequested(hostKey, json) { root.performFor(hostKey, json); }
+        function onSplitBalanced(sessionId) {
+            if (sessionId !== Workspace.sessionId) return;
+            linkNotice.show(false, "Autobalance changed the requested split ratio.", "Split balanced", "");
+            linkNotice.noticeIcon = "columns-2";
+            linkNotice.detailed = true;
+        }
+        function onDropNotice(message) {
+            linkNotice.failure(message, "File drop");
+            linkNotice.detailed = true;
+        }
         function onImagePasteStatus(token, state, message) {
             if (!token || token !== root.imagePasteToken || root.pendingImageTarget) return;
             if (state === "uploading") {
@@ -444,6 +658,7 @@ Window {
         // A Ctrl+clicked link, forwarded first when it was a remote host's
         // localhost link.
         function onLinkReady(hostKey, url, original, forwarded, error) {
+            if (root.pendingExternalLink) return;
             if (error) {
                 linkNotice.failure("Couldn't open " + original + ": " + error);
                 return;
@@ -473,6 +688,7 @@ Window {
     }
     Connections {
         target: Remote
+        function onHostsChanged() { Qt.callLater(root.openLinkedSession); }
         function onHostSheetRequested(host) { hostSheet.show(host); }
     }
 
@@ -494,7 +710,17 @@ Window {
         if (r.session_id && !args.session_id) args.session_id = r.session_id;
         if (r.block_id && !args.block_id) args.block_id = r.block_id;
         let error = null;
-        if (name === "pane.paste") {
+        if (sshPrompt.visible) {
+            error = { code: "refused", message: "SSH sign-in in progress." };
+        } else if (name === "client.url.open") {
+            requestedLink(hostKey, r, true);
+            return;
+        } else if (name === "client.list.next" || name === "client.list.previous") {
+            if (!moveInList(name === "client.list.next" ? 1 : -1))
+                error = { code: "refused", message: "Open a list before moving its selection." };
+        } else if (name === "pane.copy_mode.enter") {
+            error = { code: "refused", message: "Enter copy mode from the terminal's keyboard." };
+        } else if (name === "pane.paste") {
             const refusal = pasteConfirm.open ? "A paste is awaiting a decision." : run(name, args, { host: hostKey, session: args.session_id });
             if (refusal) error = { code: "refused", message: refusal };
         } else if (name === "session.select") {
@@ -502,11 +728,52 @@ Window {
             // session (`-s`); by id anywhere, by label on the asking host first.
             const given = r.args || {};
             const want = given.session_id || given.session || given.id || given.label || r.session_id || "";
-            const s = sessions.find(x => x.session_id === want)
+            const s = sessions.find(x => x.session_id === want && x.host === hostKey)
+                   || sessions.find(x => x.session_id === want)
                    || sessions.find(x => x.label === want && x.host === hostKey)
                    || sessions.find(x => x.label === want);
-            if (s) Nav.switchSession(s.session_id);
+            if (s) Nav.switchSession(s.session_id, s.host);
             else error = { code: "not_found", message: "No session " + want };
+        } else if (name.startsWith("client.scroll.") && (name === "client.scroll.to_bottom" || Actions.list.some(a => a.name === name))) {
+            if (hostKey !== Workspace.hostKey || (args.session_id && args.session_id !== Workspace.sessionId)) {
+                error = { code: "not_found", message: "The requested terminal isn't visible." };
+            } else if ((name === "client.scroll.lines" && !Number.isInteger(args.count)) ||
+                       (name === "client.scroll.pages" && !Number.isFinite(args.count))) {
+                error = { code: "invalid_argument", message: "Supply a numeric count, using a whole number for lines." };
+            } else if (!run(name, args, true)) {
+                error = { code: "not_found", message: "The requested terminal isn't visible." };
+            }
+        } else if (name === "client.setting.interface.inactive_panes.content_opacity" ||
+                   name === "client.setting.interface.inactive_panes.surface_opacity") {
+            const row = Schema.rowForAction(name);
+            let value = args.value;
+            if (args.reset === true) value = 0.7;
+            else if (args.increase !== undefined || args.decrease !== undefined) {
+                const steps = args.increase !== undefined ? args.increase : args.decrease;
+                value = Number.isInteger(steps) && steps >= 0
+                    ? Prefs[row.key] + steps * row.step * (args.increase !== undefined ? 1 : -1) : NaN;
+            }
+            if (!Number.isFinite(value)) error = { code: "invalid_argument", message: "Specify value, increase, decrease or reset." };
+            else Prefs[row.key] = Math.max(row.min, Math.min(row.max, value));
+        } else if (name === "client.setting.terminal.new_sessions.default_folder") {
+            if (typeof args.value !== "string" || args.value.length > 4096 || /[\0\r\n]/.test(args.value))
+                error = { code: "invalid_argument", message: "Supply a folder path or an empty string." };
+            else Prefs.terminalDefaultFolder = args.value;
+        } else if (name === "client.setting.interface.undo_close.time_limit" && args.value !== undefined) {
+            if (!Number.isInteger(args.value) || args.value < 0 || args.value > 300)
+                error = { code: "invalid_argument", message: "Choose 0 through 300 seconds." };
+            else if (args.value !== 0 && args.value !== 60 && !Remote.supportsUndoTime(hostKey))
+                error = { code: "not_supported", message: "This server only supports Off or one minute." };
+            else Prefs.undoCloseSeconds = args.value;
+        } else if (name === "client.setting.terminal.colors.bold_bright" || name === "client.setting.interface.window.sidebar_swipe"
+                   || name === "client.setting.interface.tab_closing.last_tab") {
+            const row = Schema.rowForAction(name);
+            const choices = row.choices.map(item => item.id);
+            if (args.value === undefined) Prefs[row.key] = choices[(choices.indexOf(Prefs[row.key]) + 1) % choices.length];
+            else if (choices.includes(args.value)) Prefs[row.key] = args.value;
+            else error = { code: "invalid_argument", message: "Choose one of " + choices.join(", ") };
+        } else if (name === "client.setting.interface.keyboard_trackpad.use_gestures" && args.value !== undefined && typeof args.value !== "boolean") {
+            error = { code: "invalid_argument", message: "Gesture preference needs a boolean." };
         } else if (Schema.rowForAction(name) && args.value !== undefined) {
             // A setting with a value to set: set it.
             run(name, args, true);
@@ -585,7 +852,12 @@ Window {
     }
     onUnseenAttentionChanged: Qt.callLater(markSeen)
     onViewChanged: { checkSwitch(); Qt.callLater(markSeen); Qt.callLater(recordNavFocus); }
-    onActiveChanged: Qt.callLater(markSeen)
+    onActiveChanged: {
+        Qt.callLater(markSeen);
+        // Switching to a browser to complete SSH approval must keep the attempt alive.
+        if (Desktop.quick && Prefs.quickHideOnBlur && !active && visible && !sshPrompt.visible
+            && !readPrompt.request && !pendingExternalLink && !pasteConfirm.open) dismissQuick();
+    }
     onOverlayOpenChanged: Qt.callLater(markSeen)
 
     property var seenStates: null   // "block/status id" -> state, once loaded
@@ -644,6 +916,38 @@ Window {
     }
     Connections {
         target: Notifier
+        function onClipboardRequested(blockId, connection, bell) {
+            if (!root.active || root.modalOpen || root.keyboardBlockId !== blockId
+                || connection !== Workspace.hostConnection || root.switchPending) return;
+            const t = panes.pasteTarget(blockId, true);
+            if (!root.displayedPasteTarget(t)) return;
+            const request = { target: t, revision: root.typedImageRevision(t), bell: bell };
+            if (request.revision === "invalid") return;
+            if (Prefs.clipboardReadAccess !== "ask") {
+                root.answerRead(request, Prefs.clipboardReadAccess === "allow");
+                return;
+            }
+            // Remember which foreground process was waiting. A program may
+            // exit and return to the shell while the prompt is on screen.
+            if (readPrompt.checking) return;
+            readPrompt.checking = true;
+            Remote.request(t.address.host, "com.superlogical.terminal.process", {
+                session_id: t.address.session, block_id: blockId, args: {}
+            }, (ok, result) => {
+                readPrompt.checking = false;
+                if (!root.active || root.modalOpen || root.keyboardBlockId !== blockId
+                    || !root.displayedPasteTarget(t) || root.typedImageRevision(t) !== request.revision) return;
+                const pid = ok && result?.foreground?.pid;
+                if (!Number.isSafeInteger(pid) || pid <= 0 || Prefs.clipboardReadAccess !== "ask") {
+                    root.answerRead(request, false);
+                    return;
+                }
+                request.pid = pid;
+                readPrompt.request = request;
+                readPrompt.forceActiveFocus();
+                readDeadline.restart();
+            });
+        }
         function onTerminalNotified(blockId, title, body) {
             if (!Prefs.allowsTerminalNotifications) return;
             // Not while you're looking at it.
@@ -667,7 +971,7 @@ Window {
         function onEngagedChanged() {
             if (!Nav.engaged) return;
             Workspace.markEngaged();
-            if (Workspace.sessionId) Prefs.lastSessionId = Workspace.sessionId;
+            if (!Desktop.quick && Workspace.sessionId) Prefs.lastSessionId = Workspace.sessionId;
         }
     }
     property int imagePasteSerial: 0
@@ -788,7 +1092,16 @@ Window {
         pasteText(target, clipboardProbe.clipboardText(), typed);
     }
 
+    function moveInList(delta) {
+        if (commandPalette.open && !commandPalette.inputPage) commandPalette.moveSelection(delta);
+        else if (sessionPicker.visible) sessionPicker.moveSelection(delta);
+        else if (topBar.activityOpen) topBar.moveActivity(delta);
+        else if (sidebar.activityFocused) sidebar.moveActivity(delta);
+        else return false;
+        return true;
+    }
     function run(name, args, remote) {
+        if (Desktop.quick && !Actions.quickAction(name)) return;
         Nav.engaged = true;
         if (name !== "client.sidebar.activity.toggle"
             && name !== "client.sidebar.activity.by_session"
@@ -796,6 +1109,25 @@ Window {
             topBar.closeActivity();
         }
         switch (name) {
+        case "client.quick_terminal.toggle":
+            Prefs.sync();
+            if (!Desktop.launchQuick()) linkNotice.failure("Couldn’t launch Quick Terminal.");
+            return;
+        case "client.window.new":
+            if (!Desktop.newWindow(sessionLink(Workspace.sessionId))) linkNotice.failure("Couldn’t open a new window.");
+            return;
+        case "client.session.copy_link": {
+            const link = sessionLink(args && args.session_id || Workspace.sessionId, args && args.host);
+            if (link) {
+                clipboardProbe.copyText(link);
+                linkNotice.show(false, "Session link copied", "Copied", "");
+            }
+            return;
+        }
+        case "client.key_hints.show":
+            startLeader();
+            explicitHints = true;
+            return;
         case "client.palette.toggle": sessionPicker.close(); settingsWindow.hide(); commandPalette.toggle(); return;
         case "client.window.fullscreen.toggle":
             root.visibility = root.visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen;
@@ -846,6 +1178,12 @@ Window {
         case "client.theme.reload": Theme.reload(); return;
         case "client.navigate.back": navBack(); return;
         case "client.navigate.forward": navForward(); return;
+        case "pane.copy_mode.enter": {
+            const block = root.keyboardBlockId || panes.focusedBlockId;
+            const card = block && panes.cardFor(block);
+            if (card) card.enterCopyMode();
+            return;
+        }
         case "pane.copy": {
             const block = (args && args.block_id) || root.keyboardBlockId || panes.focusedBlockId;
             if (block && clipboardProbe.copyBlockSelection(block))
@@ -866,20 +1204,22 @@ Window {
             if (block) clipboardProbe.copyText(block);
             return;
         }
-        case "client.scroll.page_up": {
-            const block = (args && args.block_id) || root.keyboardBlockId || panes.focusedBlockId;
-            if (block) panes.scrollBlockPages(block, -1);
+        case "client.setting.interface.active_panes.fade":
+            if (args && ["off", "surface", "content", "both"].includes(args.value)) Prefs.applyPaneFade(args.value, 0.35);
+            else settingsWindow.show("interface:panes");
             return;
-        }
-        case "client.scroll.page_down": {
-            const block = (args && args.block_id) || root.keyboardBlockId || panes.focusedBlockId;
-            if (block) panes.scrollBlockPages(block, 1);
-            return;
-        }
+        case "client.scroll.page_up":
+        case "client.scroll.page_down":
+        case "client.scroll.lines":
+        case "client.scroll.pages":
+        case "client.scroll.top":
+        case "client.scroll.bottom":
         case "client.scroll.to_bottom": {
             const block = (args && args.block_id) || root.keyboardBlockId || panes.focusedBlockId;
-            if (block) panes.scrollBlockToBottom(block);
-            return;
+            const card = block && panes.cardFor(block);
+            if (!card) return false;
+            card.scroll(name, args && args.count !== undefined ? args.count : 1);
+            return true;
         }
         case "client.sidebar.activity.toggle":
             if (sidebarShown) Prefs.sidebarShowsActivity = !Prefs.sidebarShowsActivity;
@@ -888,6 +1228,7 @@ Window {
         case "client.sidebar.activity.by_session": Prefs.activityGrouping = "session"; return;
         case "client.sidebar.activity.by_priority": Prefs.activityGrouping = "priority"; return;
         case "client.host.add": Remote.addHost(); return;
+        case "client.pair_device": settingsWindow.show("server"); return;
         case "client.host.reconnect": Workspace.retryHost(Workspace.hostKey); return;
         case "server.tailscale.login": Remote.tailscaleSignIn(); return;
         case "server.tailscale.enable": Remote.tailscaleCall(name, { allow_tailnet_members: false, hostname: Workspace.defaultTailscaleHostname || undefined }); return;
@@ -935,6 +1276,15 @@ Window {
         if ((name === "client.tab.next" || name === "client.tab.previous") && tabs.length > 1 && at >= 0) {
             const to = tabs[(at + (name === "client.tab.next" ? 1 : tabs.length - 1)) % tabs.length];
             parkKeyboard(Workspace.sessionId, to.window_id);
+        } else if (name === "client.tab.move_to_session") {
+            if (!args || !args.to_session_id) {
+                commandPalette.show("move-tab", args && args.session_id, args && args.window_id);
+                return;
+            }
+            parkKeyboard(args.to_session_id, args.window_id || "");
+        } else if (name === "client.tab.move_to_previous_session" || name === "client.tab.move_to_next_session") {
+            if (at < 0 || !sessions.some(s => s.host === Workspace.hostKey && s.session_id !== Workspace.sessionId)) return;
+            parkKeyboard("", "");
         } else if (name === "client.tab.goto" && args && args.index) {
             // Alt+9 (or a negative index) is the last tab, as Rex's action
             // resolves it; others by number.
@@ -997,12 +1347,15 @@ Window {
     }
 
     function openSessionPicker() {
+        if (Desktop.quick) return;
         if (barShown) sessionPicker.openUnder(topBar.sessionAnchor);
         else commandPalette.show("sessions", "");
     }
 
+    property bool explicitHints: false
     property Item leaderTerminal: null
     function startLeader() {
+        explicitHints = false;
         leaderTerminal = activeFocusItem;
         leaderActive = true;
         leaderTimeout.restart();
@@ -1175,6 +1528,18 @@ Window {
         }
     }
 
+    // Rex omits the windows array for a kept session with no tabs. A missing
+    // view during reconnect must never look like an invitation to create one.
+    SettingButton {
+        anchors.centerIn: panes
+        visible: Workspace.status === "connected" && !!root.view && root.view.session_id === Workspace.sessionId
+                 && !root.view.active_window_id && !(root.view.windows || []).length
+        icon: "plus"
+        text: "New Tab"
+        primary: true
+        onClicked: root.run("client.tab.new")
+    }
+
     // While the server is away (restarting, or the network dropped), the
     // last screen stays up and a quiet capsule says we're on it.
     Rectangle {
@@ -1227,6 +1592,8 @@ Window {
 
         readonly property bool isConnecting: Workspace.status === "connecting" || !Workspace.status
         readonly property bool isMissingServer: Workspace.status === "missing_server"
+        readonly property bool noSessions: Workspace.status === "connected" && !root.sessions.length && !Desktop.quick
+        readonly property bool chooseSession: Workspace.status === "connected" && root.sessions.length > 0 && !Desktop.quick
         readonly property string errorDetail: {
             const raw = Workspace.status || "";
             return raw.replace(/^error:\s*/, "").replace(/^(io|protocol|websocket):\s*/, "");
@@ -1251,12 +1618,12 @@ Window {
 
             // Quiet connecting state.
             Text {
-                visible: emptyState.isConnecting
+                visible: emptyState.isConnecting || !!root.pendingSessionLink
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
-                text: "Reaching for the server…"
+                text: root.pendingSessionLink ? "Looking for this session…" : "Reaching for the server…"
                 textFormat: Text.PlainText
                 color: Style.t.textSecondary
                 font.family: Style.uiFont
@@ -1264,9 +1631,18 @@ Window {
                 renderType: Text.NativeRendering
             }
 
+            SettingButton {
+                anchors.horizontalCenter: parent.horizontalCenter
+                visible: (emptyState.noSessions || emptyState.chooseSession) && !root.pendingSessionLink
+                text: emptyState.noSessions ? "New Session" : "Choose Session"
+                icon: "plus"
+                primary: true
+                onClicked: root.run(emptyState.noSessions ? "session.new" : "session.switch")
+            }
+
             // Missing local Rex server or offline connection error.
             Column {
-                visible: !emptyState.isConnecting
+                visible: !emptyState.isConnecting && !emptyState.noSessions && !emptyState.chooseSession && !root.pendingSessionLink
                 width: parent.width
                 spacing: 12
 
@@ -1338,6 +1714,78 @@ Window {
         }
     }
 
+    function answerRead(request, approved) {
+        const t = request.target;
+        const valid = () => !request.cancelled && root.active && !root.switchPending && displayedPasteTarget(t)
+            && typedImageRevision(t) === request.revision
+            && (readPrompt.request === request ? readPrompt.activeFocus : !modalOpen && keyboardBlockId === t.address.block);
+        if (!valid()) return;
+        // Reading a clipboard offer can run a nested event loop.
+        let text = approved && Prefs.clipboardReadAccess !== "deny" ? clipboardProbe.clipboardText() : "";
+        if (!valid()) return;
+        if (!Desktop.clipboardTextFits(text)) {
+            linkNotice.failure("Clipboard text exceeds the OSC 52 limit.");
+            text = "";
+        }
+        Remote.request(t.address.host, "little_arms.clipboard_reply", Object.assign({}, t.address, {
+            revision: Number(request.revision), bell: request.bell, pid: request.pid, text: text
+        }));
+    }
+    Rectangle {
+        id: readPrompt
+        property bool checking: false
+        property var request: null
+        visible: !!request
+        anchors.fill: parent
+        z: 14
+        color: Qt.rgba(0, 0, 0, 0.4)
+        readonly property bool current: !!request && root.active && !root.switchPending
+            && root.displayedPasteTarget(request.target) && root.typedImageRevision(request.target) === request.revision
+        onCurrentChanged: {
+            // Don't change the inputs of the current binding while evaluating it.
+            // A prompt that lost focus stays cancelled even if focus returns.
+            if (!request || current) return;
+            const expired = request;
+            expired.cancelled = true;
+            Qt.callLater(() => { if (request === expired) finish(false); });
+        }
+        function finish(approved) {
+            if (!request) return;
+            readDeadline.stop();
+            if (current) root.answerRead(request, approved);
+            request = null;
+            root.refocus();
+        }
+        Timer { id: readDeadline; interval: 10000; onTriggered: readPrompt.finish(false) }
+        Keys.onPressed: event => {
+            event.accepted = true;
+            if (event.key === Qt.Key_Escape && !event.isAutoRepeat) readPrompt.finish(false);
+        }
+        MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onClicked: readPrompt.finish(false) }
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(416, parent.width - 48)
+            height: readColumn.implicitHeight + 32
+            radius: Style.r(12); color: Style.t.container
+            border.color: Style.t.popoverBorder
+            Column {
+                id: readColumn
+                x: 18; y: 16; width: parent.width - 36; spacing: 14
+                Text {
+                    width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                    text: "Allow the focused program on " + Remote.hostName(Remote.host(Workspace.hostKey)) + " to read your clipboard text?"
+                    color: Style.t.text; font.family: Style.uiFont; font.pixelSize: 14
+                }
+                Row {
+                    anchors.right: parent.right; spacing: 8
+                    SettingButton { text: "Deny"; onClicked: readPrompt.finish(false) }
+                    SettingButton { text: "Allow Once"; primary: true; onClicked: readPrompt.finish(true) }
+                }
+            }
+        }
+    }
+
+    SshPrompt { id: sshPrompt; onClosed: root.refocus() }
     PasteConfirm { id: pasteConfirm; anchors.fill: parent; z: 11; onClosed: root.refocus() }
 
     LinkNotice {
@@ -1356,17 +1804,39 @@ Window {
     }
 
     // Confirmation overlay for non-web links (ssh://, etc.) when "Links that open apps" is Ask First.
+    function handleLinkKey(event) {
+        event.accepted = true;
+        if (event.isAutoRepeat) return;
+        if (event.key === Qt.Key_Escape) {
+            Nav.holdKey(event.key, event.nativeScanCode);
+            root.cancelPendingExternalLink();
+        } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                   && (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier
+                   && !root.pendingLinkDecision?.remote) {
+            // Only a link the user clicked can accept a terminal keystroke.
+            Nav.holdKey(event.key, event.nativeScanCode);
+            root.openPendingExternalLink(false);
+        }
+    }
     function openPendingExternalLink(trust) {
         const u = root.pendingExternalLink;
         if (!u) return;
-        if (trust) root.trustScheme(root.pendingExternalScheme);
+        const decision = pendingLinkDecision;
+        pendingLinkDecision = null;
+        linkDeadline.stop();
+        if (trust && root.pendingExternalScheme !== "file") root.trustScheme(root.pendingExternalScheme);
         root.pendingExternalLink = "";
         root.pendingExternalScheme = "";
         root.refocus();
+        if (decision) { decision.respond(true); return; }
         if (!Qt.openUrlExternally(u)) linkNotice.failure("Couldn't open " + u);
     }
     function cancelPendingExternalLink() {
         if (!root.pendingExternalLink) return;
+        linkDeadline.stop();
+        const decision = pendingLinkDecision;
+        pendingLinkDecision = null;
+        if (decision) decision.respond(false);
         root.pendingExternalLink = "";
         root.pendingExternalScheme = "";
         root.refocus();
@@ -1389,34 +1859,31 @@ Window {
             border.width: 1
             border.color: Style.t.popoverBorder
             focus: linkConfirmOverlay.visible
-            Keys.onEscapePressed: event => { event.accepted = true; if (!event.isAutoRepeat) root.cancelPendingExternalLink(); }
-            Keys.onReturnPressed: event => {
-                event.accepted = true;
-                if (!event.isAutoRepeat && (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier)
-                    root.openPendingExternalLink(false);
-            }
-            Keys.onEnterPressed: event => {
-                event.accepted = true;
-                if (!event.isAutoRepeat && (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier)
-                    root.openPendingExternalLink(false);
-            }
-            Keys.onPressed: event => event.accepted = true
+            Keys.onPressed: event => root.handleLinkKey(event)
             Column {
                 id: linkCol
                 x: 18; y: 16; width: parent.width - 36; spacing: 12
                 Text {
-                    text: "Open " + root.pendingExternalScheme + ":// link?"
+                    width: parent.width; wrapMode: Text.Wrap
+                    text: root.pendingExternalScheme !== "file" ? "Open " + root.pendingExternalScheme + ":// link?"
+                        : root.pendingFileHost ? "Download a temporary copy from " + root.pendingFileHost + " and open it here?"
+                        : "Open this file on your computer?"
+                    textFormat: Text.PlainText
                     color: Style.t.text; font.family: Style.uiFont; font.pixelSize: 15; font.weight: Font.DemiBold
                 }
                 Text {
                     width: parent.width; wrapMode: Text.WrapAnywhere
                     text: root.pendingExternalLink
+                    textFormat: Text.PlainText
+                    maximumLineCount: 6
+                    elide: Text.ElideMiddle
                     color: Style.t.textSecondary; font.family: Style.monoFont; font.pixelSize: 12
                 }
                 Row {
                     anchors.right: parent.right; spacing: 8
                     SettingButton { text: "Cancel"; onClicked: root.cancelPendingExternalLink() }
                     SettingButton {
+                        visible: root.pendingExternalScheme !== "file"
                         text: "Always Open"
                         onClicked: root.openPendingExternalLink(true)
                     }
@@ -1436,7 +1903,7 @@ Window {
         x: Math.max(12, Math.min(root.width - width - 12, panes.x + panes.width / 2 - width / 2))
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 32
-        shown: root.leaderActive && Prefs.showsKeySequenceHints
+        shown: root.leaderActive && (Prefs.showsKeySequenceHints || root.explicitHints)
         chord: root.leaderChord
         overrides: root.leaderOverrides
     }
@@ -1520,7 +1987,7 @@ Window {
                 spacing: 12
                 Text {
                     width: parent.width
-                    text: "Couldn’t launch command"
+                    text: Desktop.quick ? "Couldn’t start Quick Terminal" : "Couldn’t launch command"
                     color: Style.t.text
                     font.family: Style.uiFont
                     font.pixelSize: 15
@@ -1634,13 +2101,13 @@ Window {
     // Off while the leader waits, so a second press of its chord reaches
     // leaderKey, which sends it through to the program.
     // Only in a terminal: the leader's next key has to reach one.
-    Shortcut { sequences: root.sequencesFor("client.leader", ["Ctrl+Space"]); autoRepeat: false; enabled: sequences.length > 0 && !root.modalOpen && !root.leaderActive && root.terminalFocused
+    Shortcut { sequences: root.sequencesFor("client.leader", ["Ctrl+Space"]); autoRepeat: false; enabled: sequences.length > 0 && !root.shortcutsOff && root.terminalFocused
                onActivated: root.startLeader() }
     // The host sheet, paste prompt, and launch error sit above both; they keep
     // the keyboard until dismissed. ApplicationShortcut lets workspace chords
     // work while non-modal popups like ActivityPopover are open.
-    Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("client.palette.toggle", ["Ctrl+Shift+P"]); enabled: sequences.length > 0 && !hostSheet.open && !pasteConfirm.open && !root.launchErrorOpen && root.pendingExternalLink === "" && !root.leaderActive && !(settingsWindow.open && Nav.recordingShortcut) && Nav.openMenus === 0; onActivated: root.run("client.palette.toggle") }
-    Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("client.settings", ["Ctrl+,"]); enabled: sequences.length > 0 && !hostSheet.open && !pasteConfirm.open && !root.launchErrorOpen && root.pendingExternalLink === "" && !root.leaderActive && !(settingsWindow.open && Nav.recordingShortcut) && Nav.openMenus === 0; onActivated: root.run("client.settings") }
+    Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("client.palette.toggle", ["Ctrl+Shift+P"]); enabled: sequences.length > 0 && !sshPrompt.visible && !hostSheet.open && !pasteConfirm.open && !readPrompt.request && !root.launchErrorOpen && root.pendingExternalLink === "" && !root.leaderActive && !(settingsWindow.open && Nav.recordingShortcut) && Nav.openMenus === 0; onActivated: root.run("client.palette.toggle") }
+    Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("client.settings", ["Ctrl+,"]); enabled: sequences.length > 0 && !sshPrompt.visible && !hostSheet.open && !pasteConfirm.open && !readPrompt.request && !root.launchErrorOpen && root.pendingExternalLink === "" && !root.leaderActive && !(settingsWindow.open && Nav.recordingShortcut) && Nav.openMenus === 0; onActivated: root.run("client.settings") }
     Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("client.window.fullscreen.toggle", ["F11"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("client.window.fullscreen.toggle") }
     Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("session.switch", ["Ctrl+Shift+K"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("session.switch") }
     Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("session.new", ["Ctrl+Shift+N"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("session.new") }
@@ -1673,8 +2140,8 @@ Window {
     Shortcut { context: Qt.ApplicationShortcut; sequences: root.sequencesFor("pane.move.down", ["Ctrl+Alt+Shift+Down"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("pane.move.down") }
     Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("client.tab_style.toggle", ["Ctrl+Shift+S"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("client.tab_style.toggle") }
     Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("client.sidebar.toggle", ["Ctrl+Shift+/"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("client.sidebar.toggle") }
-    Shortcut { context: Qt.ApplicationShortcut; sequences: root.sequencesFor("client.tab.next", ["Ctrl+Tab", "Ctrl+PgDown", "Ctrl+Shift+]", "Ctrl+}"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("client.tab.next") }
-    Shortcut { context: Qt.ApplicationShortcut; sequences: root.sequencesFor("client.tab.previous", ["Ctrl+Shift+Tab", "Ctrl+Shift+Backtab", "Ctrl+PgUp", "Ctrl+Shift+[", "Ctrl+{"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("client.tab.previous") }
+    Shortcut { context: Qt.ApplicationShortcut; sequences: root.sequencesFor("client.tab.next", ["Ctrl+Tab", "Ctrl+PgDown", "Ctrl+Shift+]", "Ctrl+}"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: if (!root.moveInList(1)) root.run("client.tab.next") }
+    Shortcut { context: Qt.ApplicationShortcut; sequences: root.sequencesFor("client.tab.previous", ["Ctrl+Shift+Tab", "Ctrl+Shift+Backtab", "Ctrl+PgUp", "Ctrl+Shift+[", "Ctrl+{"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: if (!root.moveInList(-1)) root.run("client.tab.previous") }
     // Alt+Left and Alt+Right stay with the terminal (word moves in shells
     // and editors), as in Rex; tabs move with Ctrl+Tab and Ctrl+Shift+Tab.
     Shortcut { context: Qt.ApplicationShortcut; sequences: root.sequencesFor("pane.focus.left", ["Ctrl+Alt+Left"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("pane.focus.left") }
@@ -1689,6 +2156,7 @@ Window {
     Shortcut { context: Qt.ApplicationShortcut; sequences: root.sequencesFor("client.font.decrease", ["Ctrl+-"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("client.font.decrease") }
     Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("client.font.reset", ["Ctrl+0"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("client.font.reset") }
     Shortcut { context: Qt.ApplicationShortcut; autoRepeat: false; sequences: root.sequencesFor("pane.copy", ["Ctrl+Shift+C"]); enabled: sequences.length > 0 && !root.shortcutsOff; onActivated: root.run("pane.copy") }
+    Shortcut { autoRepeat: false; sequences: root.sequencesFor("pane.copy_mode.enter", ["Ctrl+Shift+X"]); enabled: sequences.length > 0 && !root.shortcutsOff && root.terminalFocused; onActivated: root.run("pane.copy_mode.enter") }
     Shortcut { autoRepeat: false; sequences: root.sequencesFor("pane.paste", ["Ctrl+Shift+V"]); enabled: sequences.length > 0 && !root.shortcutsOff && root.terminalFocused; onActivated: root.run("pane.paste") }
     Shortcut { sequences: root.sequencesFor("client.scroll.page_up", ["Shift+PgUp"]); enabled: sequences.length > 0 && !root.shortcutsOff && root.terminalFocused && !root.activeTerminalAltScreen; onActivated: root.run("client.scroll.page_up") }
     Shortcut { sequences: root.sequencesFor("client.scroll.page_down", ["Shift+PgDown"]); enabled: sequences.length > 0 && !root.shortcutsOff && root.terminalFocused && !root.activeTerminalAltScreen; onActivated: root.run("client.scroll.page_down") }
@@ -1712,22 +2180,22 @@ Window {
                 context: Qt.ApplicationShortcut
                 sequence: "Alt+Shift+" + (index + 1)
                 autoRepeat: false
-                enabled: !root.shortcutsOff && !root.chordClaimed(sequence)
-                onActivated: if (index < root.sessions.length) Nav.switchSession(root.sessions[index].session_id)
+                enabled: !Desktop.quick && !root.shortcutsOff && !root.chordClaimed(sequence)
+                onActivated: if (index < root.sessions.length) Nav.switchSession(root.sessions[index].session_id, root.sessions[index].host)
             }
         }
     }
 
     // Custom shortcuts recorded in Settings > Shortcuts for actions without a built-in Shortcut above.
     Repeater {
-        model: Object.keys(root.shortcutOverrides).filter(k => !!root.shortcutOverrides[k] && !root.builtinShortcutActions[k])
+        model: Object.keys(root.shortcutOverrides).filter(k => !k.startsWith("client.list.") && !!root.shortcutOverrides[k] && !root.builtinShortcutActions[k])
         delegate: Item {
             required property string modelData
             Shortcut {
                 context: Qt.ApplicationShortcut
                 autoRepeat: false
                 sequences: Actions.expandShortcut(root.shortcutOverrides[modelData] || "")
-                enabled: !root.shortcutsOff && sequences.length > 0
+                enabled: !root.shortcutsOff && sequences.length > 0 && (!Desktop.quick || Actions.quickAction(modelData))
                 onActivated: {
                     const entry = Actions.list.find(a => a.name === modelData);
                     if (entry && entry.page) commandPalette.show(entry.page, "");

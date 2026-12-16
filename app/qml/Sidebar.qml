@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls.Basic as C
 import LittleArms
 import "Actions.js" as Actions
 import "Programs.js" as Programs
@@ -52,11 +53,20 @@ Item {
     property bool filtering: false
     property var collapsed: JSON.parse(Prefs.collapsedSessions || "[]")
     readonly property bool showingActivity: Prefs.sidebarShowsActivity
-    // The filter is for tabs; Activity has none to filter. Back from
-    // Activity to the tab list, the tab on screen comes into view.
+    readonly property bool activityFocused: visible && showingActivity && filterInput.activeFocus
+    function moveActivity(delta) { activity.moveSelection(delta); }
     onShowingActivityChanged: {
-        if (showingActivity && filtering) closeFilter();
-        if (!showingActivity) { revealedTab = ""; revealSelected(); }
+        filterInput.clear();
+        activity.currentId = "";
+        list.contentY = 0;
+        if (showingActivity && visible) {
+            filtering = true;
+            Qt.callLater(() => { if (visible && showingActivity) filterInput.forceActiveFocus(); });
+        } else if (!showingActivity) {
+            closeFilter();
+            revealedTab = "";
+            revealSelected();
+        }
     }
     // Blocked or failed tabs not yet seen, from Main; the eye's dot.
     property var attention: []
@@ -66,7 +76,7 @@ Item {
     property bool canNavForward: false
     signal navBackRequested()
     signal navForwardRequested()
-    readonly property bool pointerHovered: sbHover.hovered || filtering
+    readonly property bool pointerHovered: sbHover.hovered || (showingActivity ? activityFocused : filtering)
     HoverHandler { id: sbHover }
 
     // A pane being dragged over the sidebar, in sidebar coordinates, and the
@@ -75,6 +85,20 @@ Item {
     property var dropTarget: null
     // Whether a dragged pane can move into a tab: (sessionId, windowId) => bool.
     property var acceptsDrop: (sessionId, windowId) => false
+
+    // Tab drags target whole session groups, including collapsed and empty ones.
+    property string transferTarget: ""
+    function sessionAt(point, source) {
+        const p = list.mapFromItem(sidebar, point.x, point.y);
+        if (p.x < 0 || p.y < 0 || p.x >= list.width || p.y >= list.height) return "";
+        for (let i = 0; i < sessionGroups.count; ++i) {
+            const g = sessionGroups.itemAt(i);
+            if (!g || !g.visible || g.sid === source.sid || g.modelData.host !== source.modelData.host) continue;
+            const y = g.mapFromItem(list, p.x, p.y).y;
+            if (y >= 0 && y < g.height) return g.sid;
+        }
+        return "";
+    }
 
     function isCollapsed(id) { return collapsed.indexOf(id) >= 0; }
 
@@ -254,7 +278,7 @@ Item {
     // Filter field, shown by the filter button.
     Rectangle {
         id: filterBox
-        visible: sidebar.filtering
+        visible: sidebar.filtering || sidebar.showingActivity
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: top.bottom
@@ -276,9 +300,19 @@ Item {
             font.family: Style.uiFont
             font.pixelSize: 13
             clip: true
-            onTextChanged: sidebar.filter = text
-            Keys.onEscapePressed: sidebar.closeFilter()
-            Text { visible: !filterInput.text; text: "Filter tabs"; color: Style.t.textPlaceholder; font: filterInput.font }
+            onTextChanged: {
+                sidebar.filter = text;
+                if (sidebar.showingActivity) { activity.currentId = ""; list.contentY = 0; }
+            }
+            Keys.onEscapePressed: {
+                if (sidebar.showingActivity) Prefs.sidebarShowsActivity = false;
+                else sidebar.closeFilter();
+            }
+            Keys.onShortcutOverride: event => {
+                if (sidebar.showingActivity && Actions.listDirection(event, Nav.listBindings)) event.accepted = true;
+            }
+            Keys.onPressed: event => { if (sidebar.showingActivity) activity.keyPress(event, filterInput); }
+            Text { visible: !filterInput.text; text: sidebar.showingActivity ? "Filter activity…" : "Filter tabs"; color: Style.t.textPlaceholder; font: filterInput.font }
         }
     }
 
@@ -287,11 +321,17 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: filterBox.bottom
-        anchors.topMargin: sidebar.filtering ? 6 : 0
+        anchors.topMargin: filterBox.visible ? 6 : 0
         anchors.bottom: bottom.top
         contentHeight: (sidebar.showingActivity ? activity.implicitHeight : groups.implicitHeight) + 8
         clip: true
         boundsBehavior: Flickable.StopAtBounds
+        C.ScrollBar.vertical: C.ScrollBar {
+            visible: size < 1
+            policy: Desktop.persistentScrollbars ? C.ScrollBar.AlwaysOn : C.ScrollBar.AsNeeded
+            palette.mid: Style.t.textSecondary
+            palette.dark: Style.t.text
+        }
 
         // Right-click on empty space: the sidebar menu.
         MouseArea {
@@ -318,6 +358,13 @@ Item {
         ActivityList {
             id: activity
             visible: sidebar.showingActivity
+            keyboard: sidebar.activityFocused
+            filter: sidebar.showingActivity ? filterInput.text : ""
+            onPicked: sidebar.focusReturned()
+            onReveal: (top, bottom) => {
+                if (top < list.contentY) list.contentY = top;
+                else if (bottom > list.contentY + list.height) list.contentY = bottom - list.height;
+            }
             x: 8
             width: list.width - 16
             sessions: sidebar.sessions
@@ -332,6 +379,7 @@ Item {
             spacing: 6
 
             Repeater {
+                id: sessionGroups
                 model: sidebar.sessions
                 delegate: Column {
                     id: group
@@ -356,6 +404,16 @@ Item {
                         width: parent.width
                         height: 26
                         HoverHandler { id: headerHover }
+                        Rectangle {
+                            visible: sidebar.transferTarget === group.sid
+                            anchors.fill: parent
+                            anchors.leftMargin: 9
+                            anchors.rightMargin: 11
+                            color: Qt.alpha(Style.t.accent, 0.25)
+                            border.width: 1
+                            border.color: Style.t.accent
+                            radius: Style.capsule(height)
+                        }
                         Text {
                             anchors.left: parent.left
                             anchors.leftMargin: 20
@@ -375,13 +433,14 @@ Item {
                             acceptedButtons: Qt.LeftButton | Qt.RightButton
                             onClicked: mouse => {
                                 if (mouse.button === Qt.RightButton) {
-                                    const sid = group.sid;
+                                    const sid = group.sid, host = group.modelData.host;
                                     const args = JSON.stringify({ session_id: sid });
                                     // Sessions move within their own host's order.
                                     const own = sidebar.sessions.filter(x => x.host === group.modelData.host);
                                     sessionMenu.items = [
                                         { title: "New Tab in Session", icon: "plus", run: () => Nav.run("client.tab.new", { session_id: sid }) },
                                         { separator: true },
+                                        { title: "Copy Session Link", icon: "link", run: () => Nav.run("client.session.copy_link", { session_id: sid, host: host }) },
                                         { title: "Rename Session…", icon: "pencil", run: () => sidebar.paletteRequested("rename-session", sid) },
                                         { separator: true },
                                         { title: "Move Session Up", icon: "arrow-up", enabled: own.length > 0 && own[0].session_id !== sid,
@@ -395,7 +454,7 @@ Item {
                                     sessionMenu.openAt(header, mouse.x, mouse.y);
                                 } else {
                                     if (filterInput.activeFocus) sidebar.focusReturned();
-                                    Nav.switchSession(group.sid);
+                                    Nav.switchSession(group.sid, group.modelData.host);
                                 }
                             }
                         }
@@ -421,7 +480,7 @@ Item {
                             required property var modelData
                             readonly property var info: sidebar.blocks[modelData.focused_block_id] || ({})
                             readonly property string title: Actions.tabTitle(modelData, sidebar.blocks)
-                            readonly property bool selected: group.sid === sidebar.currentSessionId
+                            readonly property bool selected: group.modelData.host === Workspace.hostKey && group.sid === sidebar.currentSessionId
                                                              && modelData.window_id === group.modelData.active_window_id
                             // The tab on screen is kept in view, as the tab strip does.
                             // Whether the row could be placed (it's hidden while
@@ -512,9 +571,38 @@ Item {
                             }
                             MouseArea {
                                 anchors.fill: parent
-                                acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+                                acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+                                property point start
+                                property bool moved: false
+                                readonly property bool dragging: moved && pressed
+                                preventStealing: dragging
+                                cursorShape: dragging ? Qt.ClosedHandCursor : Qt.ArrowCursor
+                                onPressed: mouse => {
+                                    start = mapToItem(sidebar, mouse.x, mouse.y);
+                                    moved = false;
+                                }
+                                onPositionChanged: mouse => {
+                                    if (!(mouse.buttons & Qt.LeftButton) || !group.modelData.host_online) return;
+                                    const p = mapToItem(sidebar, mouse.x, mouse.y);
+                                    if (Math.hypot(p.x - start.x, p.y - start.y) > 6) moved = true;
+                                    if (dragging) sidebar.transferTarget = sidebar.sessionAt(p, group);
+                                }
+                                onCanceled: if (moved) sidebar.transferTarget = ""
+                                Component.onDestruction: if (moved && sidebar) sidebar.transferTarget = ""
+                                onReleased: mouse => {
+                                    if (!moved) return;
+                                    const target = sidebar.sessionAt(mapToItem(sidebar, mouse.x, mouse.y), group);
+                                    sidebar.transferTarget = "";
+                                    if (target) Nav.run("client.tab.move_to_session", {
+                                        session_id: group.sid, window_id: row.modelData.window_id, to_session_id: target
+                                    });
+                                }
                                 onClicked: mouse => {
-                                    if (mouse.button === Qt.MiddleButton)
+                                    if (moved) return;
+                                    if (mouse.button === Qt.RightButton)
+                                        Nav.openTabMenu(tabMenu, sidebar, mapToItem(sidebar, mouse.x, mouse.y),
+                                                        sidebar.sessions, group.sid, row.modelData.window_id);
+                                    else if (mouse.button === Qt.MiddleButton)
                                         Workspace.runAction("client.tab.close", JSON.stringify({ session_id: group.sid, window_id: row.modelData.window_id }));
                                     else {
                                         // Picking the tab already shown means typing
@@ -527,7 +615,7 @@ Item {
                                             // A pick from the filter is a pick: the new tab's
                                             // terminal gets the keyboard, not the filter.
                                             if (filterInput.activeFocus) sidebar.focusReturned();
-                                            Nav.focusWindow(group.sid, row.modelData.window_id);
+                                            Nav.focusWindow(group.sid, row.modelData.window_id, group.modelData.host);
                                         }
                                     }
                                 }
@@ -593,6 +681,7 @@ Item {
     }
 
     ContextMenu { id: sessionMenu }
+    ContextMenu { id: tabMenu }
     ContextMenu { id: sidebarMenu }
     ContextMenu { id: hostMenuPopup }
 }

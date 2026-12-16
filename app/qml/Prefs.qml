@@ -10,6 +10,8 @@ Settings {
     property string toolbarLayout: "left"
     property string toolbarBehavior: "always"         // always, hover, hidden
     property bool tabsFillAvailableSpace: false
+    property string lastTabBehavior: "keep_session"
+    property int undoCloseSeconds: 60
     property string tabIconColorMode: "always"        // always, active_pane, active_tab, never
     property int tabIconCount: 3                      // 0..5
     property bool sidebarVisible: true
@@ -17,6 +19,8 @@ Settings {
     property int sidebarTextSize: 0                   // 0 = system, 11..16 px
     property bool showsNavigationButtons: false
     property bool vimMotionsInSearch: true
+    property bool useTrackpadGestures: true
+    property string sidebarSwipe: "swipe"            // swipe, option_swipe, off
 
     // Appearance & panes.
     property string colorScheme: "auto"               // auto, light, dark
@@ -32,9 +36,23 @@ Settings {
     property bool autobalanceSplits: false
     property string animationStyle: "snappy"          // snappy, natural, off
     property string paneHeaderVisibility: "always"    // always, hover, hidden
-    property string fadeInactivePanes: "surface"      // off, surface, content, both
-    property real inactivePaneFadeStrength: 0.35      // how far an unfocused pane fades, 0..1
-    property bool usesInactivePaneStylesInInactiveWindows: true
+    property real inactivePaneContentOpacity: 0.7
+    property real inactivePaneSurfaceOpacity: 0.7
+    property bool usesInactivePaneStylesInInactiveWindows: false
+    // Import v0.1's mode and strength once. A faded surface was the same
+    // color as the window, equivalent to zero surface opacity.
+    function applyPaneFade(mode, strength) {
+        const amount = Math.max(0, Math.min(0.9, strength));
+        inactivePaneContentOpacity = mode === "both" || mode === "content" ? 1 - amount : 1;
+        inactivePaneSurfaceOpacity = mode === "both" || mode === "surface" ? 0 : 1;
+    }
+    function importPaneFade() {
+        const mode = value("fadeInactivePanes", "");
+        if (mode) {
+            applyPaneFade(mode, Number(value("inactivePaneFadeStrength", 0.35)));
+            setValue("fadeInactivePanes", "");
+        }
+    }
     property bool focusFollowsMouse: false
     property string floatingTaskbarCorner: "bottom-right" // top-left, top-right, bottom-left, bottom-right
 
@@ -49,6 +67,9 @@ Settings {
     property int fontDelta: 0
     property string terminalFontFamily: ""            // empty = Omarchy / system monospace
     property string terminalFontStyle: ""             // Regular, Light, Medium, etc.
+    property string terminalBoldFace: ""
+    property string terminalItalicFace: ""
+    property string terminalBoldItalicFace: ""
     property int terminalFontWeight: 400              // 100..900
     property int terminalLineHeightPercent: 0         // -20..50
     property real terminalCharacterSpacing: 0         // -2..6 px
@@ -57,7 +78,11 @@ Settings {
     property bool terminalFontSmoothing: true
     property bool terminalImproveTextContrast: true
     property bool terminalForceThemePalette: false
+    property string terminalBoldBright: "off"         // off, always, light_themes, dark_themes
     property string terminalCursorStyle: "block"      // block, bar, underline
+    property real terminalCursorThickness: 2
+    property bool terminalCursorRounded: false
+    property bool terminalCursorSmooth: false
     property string terminalCursorBlinkSpeed: "normal" // off, slow, normal, fast, custom
     property int terminalCursorBlinkIntervalMs: 530
     property bool terminalCursorStyleForced: false
@@ -68,10 +93,12 @@ Settings {
     property string terminalSelectionForeground: "theme" // theme, text, invert
     property string terminalSelectionBackground: "theme" // theme, accent
     property bool terminalSelectionRoundedCorners: true
+    property string clipboardReadAccess: "ask"
     property string terminalCustomSchemeLinks: "ask"  // ask, always, never
     property string terminalTrustedSchemes: "[]"      // JSON array of schemes always allowed
     property bool prefersGeneratedTitles: true
     property string terminalStartupCommand: ""
+    property string terminalDefaultFolder: ""
 
     // General & Remote Hosts.
     property string clientLabel: ""                   // rex.client.label; empty = hostname
@@ -100,6 +127,19 @@ Settings {
     property string leaderShortcuts: "{}"             // JSON map: actionName -> key after the leader
     property bool developerModeEnabled: false
     property string terminalAnchor: "top"             // top, bottom
+    property bool restoreFullscreen: false
+    property string quickHost: "local"
+    property string quickSessionId: ""
+    property bool quickHideOnBlur: true
+    property string quickEdge: "top"
+    property string quickToolbar: "hidden"
+    property string quickDisplay: "pointer"
+    property string quickPaneDensity: "match"
+    property real quickOpacity: 1
+    property real quickWidth: 0.8
+    property real quickHeight: 0.45
+    property real windowOpacity: 1
+    property real inactiveWindowOpacity: 1
     property string lastSessionId: ""
     property string collapsedSessions: "[]"
     property bool sidebarShowsActivity: false

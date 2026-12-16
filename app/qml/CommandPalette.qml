@@ -10,9 +10,17 @@ Item {
     id: cmd
     property bool open: false
     property string page: ""
+    property var forwards: []
+    function loadForwards() {
+        Remote.request("local", "little_arms.forwards", {}, (ok, rows) => {
+            if (cmd.page !== "forwards" || !cmd.open) return;
+            cmd.forwards = ok ? rows : [];
+            cmd.refreshKeepingSelection();
+        });
+    }
+    Timer { interval: 1500; repeat: true; running: cmd.open && cmd.page === "forwards"; onTriggered: cmd.loadForwards() }
     property string targetSessionId: ""
-    // The tab Rename Tab opened on, so switching tabs meanwhile can't
-    // rename another one.
+    // Keep the original tab for rename and transfer while the palette is open.
     property string targetWindowId: ""
     property var sessions: []
     property var blocks: ({})
@@ -32,11 +40,12 @@ Item {
     function applies(when) {
         const ts = Remote.tailscale;
         switch (when) {
+        case "transfer": return !!activeWindow() && sessions.some(s => s.host === Workspace.hostKey && s.session_id !== currentSessionId);
         case "away": return Workspace.status === "reconnecting"
                           || Workspace.status === "missing_server"
                           || Workspace.status.indexOf("error") === 0;
-        case "tailscale-off": return !!ts && ts.state === "disabled";
-        case "tailscale-login": return !!ts && (ts.state === "disabled" || ts.state === "needs_login");
+        case "tailscale-off": return !Remote.tailscaleBlocked && !!ts && ts.state === "disabled";
+        case "tailscale-login": return !Remote.tailscaleBlocked && !!ts && (ts.state === "disabled" || ts.state === "needs_login");
         case "tailscale-serving": return !!ts && !!ts.https && !!ts.https.url;
         case "tailscale-on": return !!ts && ts.state !== "disabled";
         case "tailscale-account": return !!ts && !!ts.account;
@@ -45,8 +54,8 @@ Item {
     }
 
     function sessionById(id) {
-        for (const s of sessions) if (s.session_id === id) return s;
-        return null;
+        return sessions.find(s => s.session_id === id && s.host === Workspace.hostKey)
+            || sessions.find(s => s.session_id === id) || null;
     }
     function currentSession() { return sessionById(currentSessionId); }
     function activeWindow() {
@@ -56,9 +65,14 @@ Item {
         return null;
     }
 
-    function show(p, sessionId) {
+    function show(p, sessionId, windowId) {
         page = p || "";
+        if (page === "forwards") { forwards = []; loadForwards(); }
         targetSessionId = sessionId || currentSessionId;
+        if (page === "move-tab") {
+            const source = sessionById(targetSessionId);
+            targetWindowId = windowId || (source && source.active_window_id) || "";
+        }
         if (page === "rename-session") {
             const s = sessionById(targetSessionId);
             query.text = s ? s.label : "";
@@ -80,7 +94,7 @@ Item {
 
     function push(row) {
         results.append(Object.assign({ kind: "action", name: "", html: "", subtitle: "", detail: "", chevron: false,
-                                       check: false, program: "", title: "", section: "", sessionId: "",
+                                       check: false, program: "", title: "", section: "", sessionId: "", hostKey: "",
                                        windowId: "", choice: "", tall: false, page: "", score: 0 }, row));
     }
 
@@ -92,9 +106,9 @@ Item {
         const m = Actions.match(q, label) || (host && Actions.match(q, label + " " + host));
         if (!m) return null;
         const inLabel = (m.indices || []).filter(i => i < label.length);
-        return Object.assign({ kind: "session", sessionId: s.session_id, title: label,
+        return Object.assign({ kind: "session", sessionId: s.session_id, hostKey: s.host, title: label,
                                html: Actions.highlight(label, inLabel, tint), detail: host,
-                               check: s.session_id === currentSessionId }, extra || {});
+                               check: s.host === Workspace.hostKey && s.session_id === currentSessionId }, extra || {});
     }
 
     // Sessions or hosts changed while it's open: rebuild, keeping the
@@ -106,7 +120,7 @@ Item {
         // By id where a row has one, so a rename keeps it selected; by title
         // only for rows without (Create).
         const key = r => (r.sessionId || r.windowId || r.name || r.choice
-                          ? [r.kind, r.sessionId, r.windowId, r.name, r.choice] : [r.kind, r.title]).join("\u0001");
+                          ? [r.kind, r.hostKey, r.sessionId, r.windowId, r.name, r.choice] : [r.kind, r.title]).join("\u0001");
         const wanted = was ? key(was) : "";
         rebuild();
         for (let i = 0; wanted && i < results.count; ++i) {
@@ -133,6 +147,27 @@ Item {
                 push({ kind: "choice", choice: c.id, title: c.title, html: Actions.highlight(c.title, m.indices, tint),
                        check: c.id === value });
             }
+        } else if (page === "undo-time") {
+            const timed = Remote.supportsUndoTime(Workspace.hostKey);
+            const value = timed || !Prefs.undoCloseSeconds ? Prefs.undoCloseSeconds : 60;
+            const typed = /^\d{1,3}$/.test(q.trim());
+            const times = timed ? [0, 5, 10, 15, 30, 60, 120, 180, 240, 300] : [0, 60];
+            if (!times.includes(value)) times.push(value);
+            if (typed && timed && Number(q) <= 300 && !times.includes(Number(q))) times.push(Number(q));
+            for (const seconds of times) {
+                const label = seconds === 0 ? "Off" : seconds % 60 === 0 ? seconds / 60 + " min" : seconds + " s";
+                if (typed ? Number(q) !== seconds : !Actions.match(q, label)) continue;
+                push({ kind: "undo", choice: String(seconds), title: label, html: label, check: value === seconds });
+            }
+        } else if (page === "forwards") {
+            for (const f of forwards) {
+                const label = f.target + " · " + Remote.hostName(Remote.host(f.host));
+                const m = Actions.match(q, label);
+                if (m) push({ kind: "forward", choice: f.connection + "/" + f.id, title: label,
+                              html: Actions.highlight(label, m.indices, tint), subtitle: f.listener, tall: true });
+            }
+            if (!q && forwards.length > 0)
+                push({ kind: "forward", choice: "all", title: "Close All Forwards", html: "Close All Forwards" });
         } else if (page === "hosts") {
             for (const h of Remote.hosts) {
                 if (h.state === "this_computer" || h.state === "duplicate") continue;
@@ -143,6 +178,15 @@ Item {
                        detail: h.state === "online" ? "" : Remote.stateLabel(h), check: h.key === Workspace.hostKey });
             }
             push({ kind: "action", name: "client.host.add", title: "Add Remote Host…", html: "Add Remote Host…" });
+        } else if (page === "move-tab") {
+            const source = sessionById(targetSessionId);
+            if (source && source.host_online && source.windows.some(w => w.window_id === targetWindowId)) {
+                for (const s of sessions) {
+                    if (s.host !== source.host || s.session_id === targetSessionId) continue;
+                    const row = sessionRow(s, q, tint, { kind: "transfer", check: false });
+                    if (row) push(row);
+                }
+            }
         } else if (page === "sessions") {
             for (const s of sessions) {
                 const r = sessionRow(s, q, tint);
@@ -155,6 +199,7 @@ Item {
             if (q) {
                 const tabs = [];
                 for (const s of sessions) {
+                    if (Desktop.quick && (s.host !== Workspace.hostKey || s.session_id !== currentSessionId)) continue;
                     for (const w of s.windows || []) {
                         const title = Actions.tabTitle(w, blocks);
                         const m = Actions.match(q, title);
@@ -162,16 +207,16 @@ Item {
                         const info = blocks[w.focused_block_id] || {};
                         // With remote hosts, the subtitle names the host too.
                         const host = Remote.remoteHosts.length > 0 ? Remote.hostName(Remote.host(s.host)) : "";
-                        tabs.push({ kind: "tab", sessionId: s.session_id, windowId: w.window_id, title: title,
+                        tabs.push({ kind: "tab", sessionId: s.session_id, hostKey: s.host, windowId: w.window_id, title: title,
                                     html: Actions.highlight(title, m.indices, tint), detail: host,
                                     subtitle: s.label || "untitled",
                                     program: info.program || "", tall: true, section: "Tabs", score: m.score,
-                                    check: s.session_id === currentSessionId && w.window_id === s.active_window_id });
+                                    check: s.host === Workspace.hostKey && s.session_id === currentSessionId && w.window_id === s.active_window_id });
                     }
                 }
                 tabs.sort((a, b) => b.score - a.score);
                 for (const t of tabs.slice(0, 6)) push(t);
-                for (const s of sessions) {
+                if (!Desktop.quick) for (const s of sessions) {
                     const r = sessionRow(s, q, tint, { section: "Sessions" });
                     if (r) push(r);
                 }
@@ -179,7 +224,12 @@ Item {
             const commands = [];
             for (const a of Actions.list) {
                 if (a.when && !applies(a.when)) continue;
-                const m = Actions.match(q, a.title);
+                if (a.listOnly || (Desktop.quick && !Actions.quickAction(a.name))) continue;
+                let m = Actions.match(q, a.title);
+                if (!m && Actions.synonyms(a.name)) {
+                    const alias = Actions.match(q, Actions.synonyms(a.name));
+                    if (alias) m = { score: alias.score, indices: [] };
+                }
                 if (q && !m) continue;
                 const value = a.setting ? Actions.settingLabel(a.setting, Prefs[a.setting]) : "";
                 commands.push({ kind: "action", name: a.name, title: a.title, section: q ? "Commands" : "",
@@ -193,6 +243,10 @@ Item {
         list.currentIndex = results.count > 0 ? 0 : -1;
     }
 
+    function moveSelection(delta) {
+        if (delta > 0) list.incrementCurrentIndex();
+        else list.decrementCurrentIndex();
+    }
     function activate(index) {
         if (inputPage) {
             const label = query.text;
@@ -208,11 +262,17 @@ Item {
         const row = results.get(index);
         switch (row.kind) {
         case "tab":
-            Nav.focusWindow(row.sessionId, row.windowId);
+            Nav.focusWindow(row.sessionId, row.windowId, row.hostKey);
             hide();
             return;
+        case "transfer": {
+            const args = { session_id: targetSessionId, window_id: targetWindowId, to_session_id: row.sessionId };
+            hide();
+            Nav.run("client.tab.move_to_session", args);
+            return;
+        }
         case "session":
-            Nav.switchSession(row.sessionId);
+            Nav.switchSession(row.sessionId, row.hostKey);
             hide();
             return;
         case "create":
@@ -221,6 +281,17 @@ Item {
             return;
         case "choice":
             Prefs[choicePage.setting] = row.choice;
+            hide();
+            return;
+        case "undo":
+            Prefs.undoCloseSeconds = Number(row.choice);
+            hide();
+            return;
+        case "forward":
+            for (const f of forwards) {
+                if (row.choice === "all" || row.choice === f.connection + "/" + f.id)
+                    Remote.request(f.host, "little_arms.stop_forward", { connection: f.connection, id: f.id });
+            }
             hide();
             return;
         case "host":
@@ -241,7 +312,7 @@ Item {
 
     // Clicking outside dismisses, with no dimming: Rex doesn't dim.
     MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons
-        onClicked: mouse => { if (mouse.button === Qt.LeftButton) cmd.hide(); }
+        onPressed: mouse => { cmd.hide(); mouse.accepted = false; }
         onWheel: wheel => wheel.accepted = true }
 
     Rectangle {
@@ -295,6 +366,10 @@ Item {
                         Text {
                             visible: !query.text
                             text: cmd.page === "sessions" ? "Switch to or create a session…"
+                                : cmd.page === "move-tab" ? "Move tab to session…"
+                                : cmd.page === "undo-time" ? (Remote.supportsUndoTime(Workspace.hostKey)
+                                    ? "Choose or type 0–300 seconds…" : "Undo Close on this server…")
+                                : cmd.page === "forwards" ? (cmd.forwards.length ? "Close a port forward…" : "No active port forwards")
                                 : cmd.page === "hosts" ? "Connect to a host…"
                                 : cmd.page === "rename-session" ? "Session name"
                                 : cmd.page === "rename-tab" ? "Tab name"
@@ -304,7 +379,13 @@ Item {
                             font: query.font
                             renderType: Text.NativeRendering
                         }
+                        Keys.onShortcutOverride: event => {
+                            if (!cmd.inputPage && Actions.listDirection(event, Nav.listBindings)) event.accepted = true;
+                        }
                         Keys.onPressed: event => {
+                            const move = !cmd.inputPage && Actions.listDirection(event, Nav.listBindings);
+                            if (move) { cmd.moveSelection(move); event.accepted = true; return; }
+                            if (!cmd.inputPage && Actions.editList(event, query, Prefs.vimMotionsInSearch)) return;
                             if (event.key === Qt.Key_Down || (event.key === Qt.Key_N && event.modifiers & Qt.ControlModifier)) {
                                 list.incrementCurrentIndex(); event.accepted = true;
                             } else if (event.key === Qt.Key_Up || (event.key === Qt.Key_P && event.modifiers & Qt.ControlModifier)) {

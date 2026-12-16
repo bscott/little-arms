@@ -12,7 +12,8 @@ A native Linux desktop client for [Rex](https://www.superlogical.com/rex/docs/),
 - Native Wayland client for local and remote (`ssh://`, `http://`, `https://`, Tailscale) Rex servers
 - Terminal rendering backed by statically linked `libghostty-vt` (Kitty graphics, ligatures, cursor styles, OSC 52 clipboard, clickable links with automatic SSH port forwarding)
 - Paste a local screenshot or image file into a Rex terminal: the image is uploaded to that server and its path pasted into the pane
-- Tiled splits, multi-pane floating windows, pane zoom, drag-and-drop tabs/panes, and session/tab activity tracking
+- Tiled splits, floating windows, pane zoom, transfers between sessions, and searchable Activity
+- Quick Terminal, session links, keyboard copy mode, and file and folder drops into remote shells
 - Automatic Omarchy theme sync plus built-in Rex themes and Ghostty/iTerm theme import
 - Command Palette, interactive Settings window, and customizable keyboard shortcuts
 
@@ -73,7 +74,7 @@ Little Arms targets Wayland and builds on any modern Linux distribution with Qt 
 Dependencies:
 
 - Rust 1.90+ (`cargo`)
-- Qt 6.9+ development packages: Base, Declarative (Qt Quick), Wayland, SVG, and ShaderTools
+- Qt 6.9+ development packages: Base (including D-Bus), Declarative (Qt Quick), Wayland, SVG, and ShaderTools
   - **Arch:** `qt6-base qt6-declarative qt6-wayland qt6-svg qt6-shadertools pkgconf`
   - **Fedora:** `qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtwayland-devel qt6-qtsvg-devel qt6-qtshadertools-devel pkgconf-pkg-config`
   - **Debian / Ubuntu:** `qt6-base-dev qt6-declarative-dev qt6-wayland-dev libqt6svg6-dev libqt6shadertools6-dev pkg-config`
@@ -107,9 +108,28 @@ Little Arms connects to your local Rex server by default. You can also pass a se
 
 ```sh
 little-arms                                  # Connect to the default local Rex server
-little-arms -S /path/to/rex.sock             # Connect to a specific Rex socket or endpoint
+REX_SERVER=/path/to/rex.sock little-arms     # Connect to a specific Rex socket or endpoint
+little-arms --quick-terminal                  # Toggle the separate Quick Terminal window
 little-arms -e nvim                          # Open a command in a new pane
 ```
+
+### Quick Terminal and session links
+
+Bind `little-arms --quick-terminal` in your desktop or compositor to toggle the window from another app. You can also bind **Toggle Quick Terminal** in Little Arms for use while the app has focus. A desktop session bus lets repeated launches reach the same window. Hiding it keeps its Rex session running. **Settings → Interface → Quick Terminal** controls the host, pinning edge, display, size, toolbar, pane style, opacity and focus behavior. Wayland compositors can override placement and opacity. The window can appear in screen recordings.
+
+Use **New Window** in the palette to open the current session in a second window. Right-click a session and choose **Copy Session Link** to return to it later. Little Arms opens links of the form `rex://session/<encoded-session-id>?host=<server-host-id>` using already configured servers. A link never adds a host or creates a session. You can enable desktop autostart in **Settings → General**.
+
+### Sessions, tabs and undo
+
+Drag a tab onto a session in the sidebar or choose **Move Tab to Session** in the palette. Both sessions must be on the same server. Moving the last tab leaves the source session empty. **Settings → Interface → Customize Tabs** lets you decide whether closing the last tab or exiting its shell should also close the session. By default the session stays open with a New Tab button.
+
+Use **Change Undo Close Time** in the palette to choose how long closed panes, tabs and sessions keep running. Choose **Off** for immediate closure. Older servers offer Off or one minute. Newer servers support up to five minutes in Little Arms. **Settings → Terminal → New Sessions** takes an absolute folder on the target server. New tabs and splits inherit the focused pane’s working directory.
+
+### Links and SSH
+
+Enable **Settings → General → Remote Control** only for trusted servers to let `rex open` request links. Remote localhost pages use `rex forward open`. When the server supplies a sign-in callback address, Little Arms opens the original URL and forwards one loopback connection for up to five minutes. **Close Port Forward** in the palette lists listeners across hosts and lets you stop one or all. Remote files require approval and the `rex` CLI. For a confirmation requested by `rex open`, click **Open** to approve or press Escape to decline. Enter leaves the prompt open. A private temporary copy opens in your desktop’s default application and may remain on disk until temporary files are cleaned up.
+
+OpenSSH approval prompts appear inside Little Arms during connection. You can select the approval URL, cancel, or retry a failed challenge. Quick Terminal stays open while you switch to a browser for approval. Prompt verification requires Linux procfs and the same OpenSSH executable on each local ProxyJump hop. Use an SSH agent for connections that require authentication on additional data channels.
 
 ## Keyboard Shortcuts
 
@@ -195,9 +215,14 @@ You can rebind or clear any shortcut in **Settings > Shortcuts** (`Ctrl+,`).
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Shift+C` | Copy Selection |
+| `Ctrl+Shift+X` | Enter Copy Mode |
 | `Ctrl+Shift+V` | Paste Clipboard |
 | `Shift+Insert` | Paste Primary Selection |
 | `Shift+PgUp` / `Shift+PgDown` | Scroll Page Up / Down (primary screen) |
+
+In copy mode, move with the arrows or `h j k l`. Shift extends a selection until you move without it. Use `v`, `V`, or `Ctrl+V` for persistent character, line, or rectangular selection. Enter or `y` copies and returns to the previous scroll position. Esc cancels.
+
+**Settings → Terminal → Permissions** controls programs requesting desktop clipboard text over OSC 52. The default is **Ask First**. Only a focused terminal in the active window can request text. **Allow** shares clipboard text with the focused program without prompting, including on a remote server.
 
 #### Image paste
 
@@ -212,6 +237,24 @@ Rex inserts the uploaded path once, without pressing Enter. If the shortcut can�
 **Limits:** 16 MiB each for encoded input and upload, 128 MiB decoded, 16,384 pixels per side, and 33,554,432 pixels total. Qt can fetch a larger clipboard offer before these checks run. Slow clipboard or filesystem access can stall capture, and a stuck file read can delay shutdown.
 
 Use a trusted server and transport: the server may retain uploads, and Little Arms doesn’t verify that the data and control connections reach the same Rex instance. If the outcome is uncertain, check the pane before retrying; Little Arms won’t retry automatically.
+
+#### Dropping files and folders
+
+Drop up to 64 local files or folders onto a shell prompt. Little Arms quotes the paths and leaves Enter to you. On the default local Unix socket, it uses the original paths. For saved hosts and remote connections, it copies each item to the shell’s current directory first. This requires Rex’s filesystem service. Each copy gets a random suffix and Little Arms checks that the destination is free before uploading. Rex has no atomic no-replace option.
+
+Open the upload icon in the pane header to check progress or cancel individual items. A folder includes hidden files. Remote uploads reject symbolic links, special files and trees with more than 65,536 entries. Supported shells are `sh`, `bash`, `zsh`, `dash`, `ash`, `ksh` and `fish`. If the shell or working directory changes during a transfer, check the original directory for completed copies.
+
+### Pairing devices
+
+Open **Settings → Server → Pair from Another Device**. Select a connected server and choose **Show QR** or **Copy URL** to share its address. The other device still needs network access. For a local Tailscale server, the address appears once HTTPS is ready. **Settings → Remote Hosts → Install Rex on Other Devices** has a separate App Store code and the server installation guide.
+
+On supported Unix sockets, **Create Invitation** starts Rex’s experimental pairing network for one device. The private link expires after five minutes. Copy it only if you trust your clipboard history. Choose **Codes Match** only after checking all six digits on the device in your hand. **Close** ends the invitation. To revoke an existing device’s access, choose **Remove… → Revoke Access** under **Paired Devices**.
+
+Rex servers with API revision 39 or newer can also report device policy. The Server page shows restrictions, features disabled at startup and any changes that need a server restart.
+
+### Lists and key hints
+
+Use Tab and Shift+Tab or the next and previous tab shortcuts to move through filtered Activity, then press Enter to visit a pane. **Select Next Row** and **Select Previous Row** in Shortcuts apply inside lists. With Vim motions disabled, Ctrl+K deletes from the cursor to the end of the search field. Bind **Show Key Hints** to a leader key to see available commands and keep the sequence open.
 
 ### Leader Sequences (`Ctrl+Space`, then key)
 

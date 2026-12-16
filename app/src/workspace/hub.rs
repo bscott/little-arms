@@ -22,6 +22,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::AbortHandle;
 
 use super::forward::{Forwards, Link};
+mod devices;
+mod drops;
 use super::{order_from, qobject, Command, Dirty, HostInput, PasteTarget, SharedOpened, State, SHELL};
 
 pub(super) const LOCAL: &str = "local";
@@ -83,9 +85,16 @@ static CONNECTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// Connect and register the connection before anything else can happen
 /// to it. Refuses to start once the app is quitting.
 async fn handshake(
+    qt: &CxxQtThread<qobject::Workspace>,
     endpoint: &Endpoint,
     info: ClientInfo,
 ) -> rex_client::Result<(Control, rex_client::Welcome, mpsc::UnboundedReceiver<Event>)> {
+    tracked(super::ssh::connect(qt, endpoint, info)).await
+}
+
+type Handshake = rex_client::Result<(Control, rex_client::Welcome, mpsc::UnboundedReceiver<Event>)>;
+
+async fn tracked(connect: impl std::future::Future<Output = Handshake>) -> Handshake {
     struct Counted;
     impl Drop for Counted {
         fn drop(&mut self) {
@@ -97,7 +106,7 @@ async fn handshake(
     if quitting() {
         return Err(rex_client::Error::Closed);
     }
-    let connected = Control::connect(endpoint, info).await?;
+    let connected = connect.await?;
     track(&connected.0);
     Ok(connected)
 }
@@ -201,7 +210,7 @@ enum HostMsg {
     Ready { key: String, generation: u64, control: Control, endpoint: Endpoint, status: Value },
     Update { key: String, generation: u64, update: Box<Update> },
     Lost { key: String, generation: u64, error: String },
-    Failed { key: String, generation: u64, error: String, missing: bool },
+    Failed { key: String, generation: u64, error: String, missing: bool, offer_retry: bool },
     Tailscale { key: String, generation: u64, status: Value },
     HostsChanged,
     HostList(Vec<Value>),
@@ -215,6 +224,8 @@ enum HostMsg {
     /// A link from openLink, ready to open (or not, with `error`).
     Link { key: String, url: String, original: String, forwarded: bool, error: String },
     ImageFinished(Result<(), rex_client::UploadError>),
+    DropProgress(u64, usize, i32),
+    DropFinished(u64, Result<(), String>),
 }
 
 /// The hub's copy of what a listed host last published.
@@ -287,6 +298,10 @@ impl Slot {
     fn local(&self) -> bool {
         self.key == LOCAL
     }
+    fn local_files(&self) -> bool {
+        // REX_SERVER can point the default slot at a remote machine.
+        self.local() && matches!(self.endpoint, Some(Endpoint::Unix(_)))
+    }
     fn listed(&self) -> bool {
         self.cache.is_some() && !self.parked()
     }
@@ -296,6 +311,23 @@ impl Slot {
     fn send(&self, cmd: HostCmd) {
         let _ = self.inbox.send(HostInput::Hub(cmd));
     }
+}
+
+// Restoring server state on another host can duplicate session IDs. A named
+// host is mandatory when supplied, even if its session has since disappeared.
+fn session_slot<'a>(slots: &'a [Slot], active: &str, host: &str, session: &str) -> Option<&'a Slot> {
+    let holds = |s: &&Slot| s.listed() && s.cache.as_ref().is_some_and(|c| c.attached.contains(session));
+    if !host.is_empty() {
+        return slots.iter().find(|s| s.key == host).filter(holds);
+    }
+    slots.iter().find(|s| s.key == active).filter(holds).or_else(|| slots.iter().find(holds))
+}
+
+// The local server supplies the saved host list. Until it does, its failure
+// is what blocks startup of a Quick Terminal on a saved host.
+fn status_slot<'a>(slots: &'a [Slot], active: &str) -> Option<&'a Slot> {
+    slots.iter().find(|s| s.key == active)
+        .or_else(|| slots.iter().find(|s| s.local() && s.phase == "offline"))
 }
 
 impl Drop for Slot {
@@ -313,6 +345,7 @@ struct ImagePaste {
 
 struct Hub {
     qt: CxxQtThread<qobject::Workspace>,
+    drops: Vec<drops::Batch>,
     image: Option<ImagePaste>,
     tx: mpsc::UnboundedSender<HostMsg>,
     /// The local server first, then remote hosts sorted by label.
@@ -348,9 +381,10 @@ pub(super) async fn run(
     let mut hub = Hub {
         qt,
         image: None,
+        drops: Vec::new(),
         tx,
         slots: Vec::new(),
-        active: LOCAL.into(),
+        active: super::QUICK.get().map(|q| q.0.clone()).unwrap_or_else(|| LOCAL.into()),
         // A `-e` launch owns this window: don't jump to a remembered session.
         preferred: if has_launch { String::new() } else { preferred },
         theme: None,
@@ -376,6 +410,7 @@ pub(super) async fn run(
                 let Some(msg) = msg else { break };
                 hub.host_msg(msg);
                 hub.invalidate_image_target();
+                hub.invalidate_drops();
             }
         }
         hub.publish_dirty();
@@ -385,7 +420,9 @@ pub(super) async fn run(
 type Connected = (Control, Endpoint, mpsc::UnboundedReceiver<Event>, Value, Value);
 
 /// Connect to the first endpoint that answers and attach to every session.
-async fn connect(local: bool, endpoints: &[String], info: ClientInfo) -> rex_client::Result<Connected> {
+async fn connect(
+    qt: &CxxQtThread<qobject::Workspace>, local: bool, endpoints: &[String], info: ClientInfo,
+) -> rex_client::Result<Connected> {
     let candidates: Vec<Endpoint> = if local {
         rex_client::local_endpoints().await?
     } else {
@@ -401,7 +438,7 @@ async fn connect(local: bool, endpoints: &[String], info: ClientInfo) -> rex_cli
     let mut last = rex_client::Error::Protocol("no addresses".into());
     for endpoint in candidates {
         let attempt = async {
-            let (control, welcome, events) = handshake(&endpoint, info.clone()).await?;
+            let (control, welcome, events) = handshake(qt, &endpoint, info.clone()).await?;
             let guard = CloseUnlessKept(Some(control.clone()));
             let listed = control.call("session.list", json!({})).await?;
             let ids: Vec<Value> = listed["sessions"]
@@ -425,10 +462,13 @@ async fn connect(local: bool, endpoints: &[String], info: ClientInfo) -> rex_cli
             guard.keep();
             Ok::<_, rex_client::Error>((control, events, boot, status))
         };
-        let timeout = if local { Duration::from_secs(10) } else { Duration::from_secs(20) };
-        match tokio::time::timeout(timeout, attempt).await {
+        // SSH has its own connection deadline, extended for an approval.
+        let timeout = if matches!(endpoint, Endpoint::Ssh { .. }) { 240 } else if local { 10 } else { 20 };
+        match tokio::time::timeout(Duration::from_secs(timeout), attempt).await {
             Ok(Ok((control, events, boot, status))) => return Ok((control, endpoint, events, boot, status)),
+            Ok(Err(e @ rex_client::Error::SshApproval(_))) => return Err(e),
             Ok(Err(e)) => last = e,
+            Err(_) if matches!(endpoint, Endpoint::Ssh { .. }) => return Err(rex_client::Error::SshApproval("connection timed out")),
             Err(_) => last = rex_client::Error::Protocol(format!("timed out reaching {}", endpoint.display())),
         }
     }
@@ -437,6 +477,7 @@ async fn connect(local: bool, endpoints: &[String], info: ClientInfo) -> rex_cli
 
 /// One host's task: its connection and its sessions.
 struct HostTask {
+    qt: CxxQtThread<qobject::Workspace>,
     key: String,
     generation: u64,
     local: bool,
@@ -492,11 +533,15 @@ impl HostTask {
             }
             // Keep taking commands while connecting, so a slow host still
             // follows show/hide and theme changes.
-            let connecting = connect(self.local, &endpoints, client_info(&self.label));
+            let qt = self.qt.clone();
+            let connecting = connect(&qt, self.local, &endpoints, client_info(&self.label));
             tokio::pin!(connecting);
             let result = loop {
                 tokio::select! {
                     r = &mut connecting => break r,
+                    // A Retry while already connecting is not permission
+                    // to repeat a failed or canceled challenge later.
+                    _ = wake.notified() => {},
                     input = inbox.recv() => {
                         let Some(input) = input else { return };
                         self.input(input).await;
@@ -560,11 +605,18 @@ impl HostTask {
                     }
                 }
                 Err(e) => {
+                    if matches!(e, rex_client::Error::SshApproval(_)) {
+                        self.parked = true;
+                    }
                     let missing = matches!(e, rex_client::Error::LocalServerMissing);
-                    let failed = HostMsg::Failed { key: self.key.clone(), generation: self.generation, error: e.to_string(), missing };
+                    let offer_retry = self.parked && !matches!(e, rex_client::Error::SshApproval(super::ssh::CANCELED));
+                    let failed = HostMsg::Failed {
+                        key: self.key.clone(), generation: self.generation, error: e.to_string(), missing, offer_retry,
+                    };
                     if self.hub.send(failed).is_err() {
                         return;
                     }
+                    if self.parked { continue; }
                 }
             }
 
@@ -619,7 +671,9 @@ impl HostTask {
                         // Into the history when it's sent, as the UI's closes
                         // are, so the two keep the order they went out in.
                         let close = matches!(name, "pane.close" | "client.close" | "client.tab.close" | "session.close");
-                        if close || matches!(name, "client.undo_close" | "session.undo_close") {
+                        if (close && super::SESSION_OPTIONS.lock().unwrap().undo_secs > 0)
+                            || matches!(name, "client.undo_close" | "session.undo_close")
+                        {
                             let _ = self.hub.send(HostMsg::CloseHistory { key: self.key.clone(), close });
                         }
                         // One that shows another session here (Undo Close
@@ -631,7 +685,9 @@ impl HostTask {
                         }
                     }
                     _ => {
-                        let _ = self.hub.send(HostMsg::Perform { key: self.key.clone(), request: event.payload.clone() });
+                        let mut request = event.payload.clone();
+                        request["connection"] = connection_token(self.generation, self.connection).into();
+                        let _ = self.hub.send(HostMsg::Perform { key: self.key.clone(), request });
                     }
                 }
             }
@@ -659,6 +715,9 @@ impl HostTask {
 
     async fn input(&mut self, input: HostInput) {
         match input {
+            HostInput::SplitBalanced { session } => {
+                let _ = self.qt.queue(move |ws| ws.split_balanced(QString::from(&session)));
+            }
             HostInput::StreamEnded { block, connection, stream, healthy } => {
                 if let Some(st) = self.state.as_mut() {
                     st.stream_ended(block, connection, stream, healthy);
@@ -824,17 +883,18 @@ impl HostTask {
         // start counts, so localhost:3000?next=https://x is still bare.
         let url = if super::forward::scheme_of(&url).is_some() { url } else { format!("http://{url}") };
         let link = Link::parse(&url);
+        let local = self.local && self.state.as_ref().is_some_and(|st| matches!(st.endpoint, Endpoint::Unix(_)));
         let scheme = super::forward::scheme_of(&url).unwrap_or_default();
         if scheme.is_empty() {
             reply(String::new(), url, false, "Little Arms doesn't open links without a scheme".into());
             return;
         }
         // A remote host's file is on that computer, not this one.
-        if scheme == "file" && !self.local {
+        if scheme == "file" && !local {
             reply(String::new(), url, false, "that file is on the other computer".into());
             return;
         }
-        let Some(link) = link.filter(|l| !self.local && l.is_local_web()) else {
+        let Some(link) = link.filter(|l| !local && l.is_local_web()) else {
             reply(url.clone(), url, false, String::new());
             return;
         };
@@ -892,9 +952,18 @@ impl HostTask {
             }
             self.launch_done = true;
         }
-        if self.local && st.order.is_empty() && self.launch_error.is_none() {
+        if let Some((host, remembered)) = super::QUICK.get() {
+            if host == &self.key && (st.current.is_empty() || !st.views.contains_key(&st.current)) {
+                if st.views.contains_key(remembered) {
+                    st.current = remembered.clone();
+                } else if let Err(e) = st.new_session(Some("Quick Terminal")).await {
+                    self.launch_error = Some(format!("Couldn’t start Quick Terminal: {e}"));
+                }
+            }
+        } else if self.local && st.order.is_empty() && self.launch_error.is_none()
+            && !super::LINK_LAUNCH.load(std::sync::atomic::Ordering::Relaxed) {
             // A fresh server: make a first session with one shell.
-            let initial = super::shell_block(true, None);
+            let initial = super::initial_shell(true);
             let created = st
                 .control
                 .call("session.create", json!({"initial_windows": [{"layout": initial}]}))
@@ -911,7 +980,7 @@ impl HostTask {
             // Shown before the connection dropped (or just launched by `-e`):
             // show it and fill in the other sessions' titles for the sidebar.
             st.show_current().await;
-            st.resync_sizes().await;
+            st.resync_sizes(State::terminal_blocks(st.view())).await;
             for (id, _) in st.order.clone() {
                 if id != current {
                     st.lookup_titles(&id).await;
@@ -1044,8 +1113,7 @@ impl State {
 
     /// Get back in line for the shown terminals and send their sizes, after
     /// a reconnect. Typing in one takes it.
-    async fn resync_sizes(&mut self) {
-        let blocks = Self::terminal_blocks(self.view());
+    pub(super) async fn resync_sizes(&mut self, blocks: Vec<String>) {
         let current = self.current.clone();
         for block in blocks {
             if let Some(&(cols, rows, cw, ch)) = self.sizes.get(&block) {
@@ -1179,6 +1247,7 @@ impl Hub {
         let forwards = Forwards::default();
         let (inbox, inbox_rx) = mpsc::unbounded_channel();
         let task = HostTask {
+            qt: self.qt.clone(),
             key: key.clone(),
             generation,
             local: key == LOCAL,
@@ -1253,10 +1322,7 @@ impl Hub {
 
     /// The host that holds a session.
     fn host_of_session(&self, session: &str) -> Option<String> {
-        self.slots
-            .iter()
-            .find(|s| s.listed() && s.cache.as_ref().is_some_and(|c| c.attached.contains(session)))
-            .map(|s| s.key.clone())
+        session_slot(&self.slots, &self.active, "", session).map(|s| s.key.clone())
     }
 
     /// The host a command with these params is for: the one holding its
@@ -1299,6 +1365,7 @@ impl Hub {
             self.active = host.to_string();
             self.dirty.view = true;
             self.dirty.sessions = true;
+            self.dirty.blocks = true;
         }
         if let Some(slot) = self.slot_mut(host) {
             slot.token = token;
@@ -1314,6 +1381,10 @@ impl Hub {
     /// Show some session when the shown one went away: another on the same
     /// host, else the local server's first, else any host's.
     fn ensure_shown(&mut self) {
+        if super::QUICK.get().is_some()
+            || (!self.user_switched && super::LINK_LAUNCH.load(std::sync::atomic::Ordering::Relaxed)) {
+            return;
+        }
         let active = self.active.clone();
         let current_ok = self
             .slot(&active)
@@ -1334,6 +1405,8 @@ impl Hub {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
+            Command::DropFiles(target, paths) => self.start_drop(target, paths),
+            Command::CancelDrop(id) => self.cancel_drop(&id),
             Command::UploadImage { token, target, focus_revision, name, data } => self.upload_image(token, target, focus_revision, name, data),
             Command::Request(id, method, params) => {
                 let host = self.host_for(&params);
@@ -1350,6 +1423,7 @@ impl Hub {
             Command::CallHost(host, method, params) => self.send(&host, HostCmd::Command(Command::Call(method, params))),
             Command::ProbeHost(id, address) => self.probe(id, address),
             Command::Quit => {
+                self.drops.clear();
                 for slot in &self.slots {
                     slot.forwards.close();
                     slot.send(HostCmd::Quit);
@@ -1369,24 +1443,18 @@ impl Hub {
                 }
             }
             Command::RetryHost(host) => {
-                if let Some(slot) = self.slot(&host) {
+                let target = if host == self.active { status_slot(&self.slots, &host) } else { self.slot(&host) };
+                if let Some(slot) = target {
                     slot.wake.notify_one();
                 }
             }
-            Command::SwitchSession(id) => {
+            Command::SwitchSession { host, session, window } => {
+                let Some(slot) = session_slot(&self.slots, &self.active, &host, &session) else { return };
+                let host = slot.key.clone();
                 self.user_switched = true;
-                if let Some(host) = self.host_of_session(&id) {
-                    self.show(&host, &id);
-                }
-            }
-            Command::FocusWindow(session, window) => {
-                self.user_switched = true;
-                let host = if session.is_empty() { Some(self.active.clone()) } else { self.host_of_session(&session) };
-                if let Some(host) = host {
-                    if !session.is_empty() {
-                        self.show(&host, &session);
-                    }
-                    self.send(&host, HostCmd::Command(Command::FocusWindow(String::new(), window)));
+                self.show(&host, &session);
+                if !window.is_empty() {
+                    self.send(&host, HostCmd::Command(Command::FocusWindow(session, window)));
                 }
             }
             Command::Theme(theme) => {
@@ -1480,7 +1548,9 @@ impl Hub {
                 // An action that switches sessions within its host (such as
                 // session.new) comes back as a `switched` update.
                 let mut host = self.host_for(&args);
-                if matches!(name, "pane.close" | "client.close" | "client.tab.close" | "session.close") {
+                if matches!(name, "pane.close" | "client.close" | "client.tab.close" | "session.close")
+                    && super::SESSION_OPTIONS.lock().unwrap().undo_secs > 0
+                {
                     self.closes.push(host.clone());
                     if self.closes.len() > 64 {
                         self.closes.remove(0);
@@ -1500,7 +1570,87 @@ impl Hub {
         }
     }
 
+    /// A clipboard reply is terminal input. Like a typed image paste, it
+    /// must still address the focused pane after any queued focus moves.
+    fn reply_to_clipboard_read(&self, host: &str, params: Value) {
+        use base64::Engine;
+        let session = params["session"].as_str().unwrap_or_default();
+        let block = params["block"].as_str().unwrap_or_default();
+        let token = params["connection"].as_str().unwrap_or_default();
+        let Some(slot) = pinned_slot(&self.slots, host, session, block, token) else { return };
+        let Some(control) = slot.control.clone() else { return };
+        let Some(revision) = params["revision"].as_u64() else { return };
+        let text = params["text"].as_str().unwrap_or_default();
+        if host != self.active || self.current_of(host) != session || text.len() > 720 * 1024 { return; }
+        let pid = params["pid"].as_u64();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+        let end = if params["bell"] == true { "\x07" } else { "\x1b\\" };
+        let (session, block) = (session.to_owned(), block.to_owned());
+        let (done, wait) = oneshot::channel();
+        slot.send(HostCmd::VerifyImageFocus { connection: slot.connection, session: session.clone(), block: block.clone(), revision, done });
+        tokio::spawn(async move {
+            if !matches!(tokio::time::timeout(VERIFY_TIMEOUT, wait).await, Ok(Ok(()))) { return; }
+            let Ok(view) = control.clone().with_timeout(VERIFY_TIMEOUT)
+                .call("session.view", json!({"session_id": session})).await else { return };
+            if focused_image_revision(&view, &session, &block) != Some(revision) { return; }
+            if let Some(pid) = pid {
+                let Ok(process) = control.clone().with_timeout(VERIFY_TIMEOUT)
+                    .call("com.superlogical.terminal.process", json!({
+                        "session_id": session, "block_id": block, "args": {}
+                    })).await else { return };
+                if process["foreground"]["pid"].as_u64() != Some(pid) { return; }
+            }
+            control.send("com.superlogical.terminal.write", json!({
+                "session_id":session, "block_id":block,
+                "args":{"data":format!("\x1b]52;c;{encoded}{end}")}
+            }));
+        });
+    }
+
     fn request(&self, id: String, host: &str, method: String, params: Value) {
+        if method == "little_arms.devices" {
+            self.devices_request(id, host, params);
+            return;
+        }
+        if method == "little_arms.clipboard_reply" {
+            return self.reply_to_clipboard_read(host, params);
+        }
+        // Local operations share the QML request/reply path, but never go on
+        // the wire. The palette can list listeners even without a current tab.
+        if method == "little_arms.forwards" {
+            let mut rows = Vec::new();
+            for slot in &self.slots {
+                for (id, target, listener) in slot.forwards.list() {
+                    rows.push(json!({"host":slot.key, "connection":connection_token(slot.generation, slot.connection),
+                                    "id":id, "target":target, "listener":listener}));
+                }
+            }
+            rows.sort_by_key(|r| (r["host"].to_string(), r["target"].to_string()));
+            let _ = self.qt.queue(move |ws| ws.reply(QString::from(&id), true, QString::from(&json!(rows).to_string())));
+            return;
+        }
+        if matches!(method.as_str(), "little_arms.open" | "little_arms.stop_forward") {
+            let slot = self.slot(host).filter(|s| s.phase == "online"
+                && params["connection"] == connection_token(s.generation, s.connection));
+            let connection = slot.and_then(|s| Some((s.forwards.clone(), s.endpoint.as_ref()?.address(), s.local_files(), s.control.clone()?)));
+            let qt = self.qt.clone();
+            tokio::spawn(async move {
+                let result = match connection {
+                    Some((forwards, _, _, _)) if method == "little_arms.stop_forward" => {
+                        forwards.stop(params["id"].as_str().unwrap_or_default());
+                        Ok(Value::Null)
+                    }
+                    Some((forwards, server, local, control)) if !control.is_closed() => {
+                        super::forward::prepare(forwards, server, local, params).await
+                    }
+                    _ => Err("The host connection changed.".into()),
+                };
+                let ok = result.is_ok();
+                let json = result.unwrap_or_else(|error| json!({"error":error}));
+                let _ = qt.queue(move |ws| ws.reply(QString::from(&id), ok, QString::from(&json.to_string())));
+            });
+            return;
+        }
         let qt = self.qt.clone();
         let control = self.slot(host).and_then(|s| s.control.clone()).filter(|c| !c.is_closed());
         tokio::spawn(async move {
@@ -1526,13 +1676,15 @@ impl Hub {
                 let mut last = rex_client::Error::Protocol("no addresses".into());
                 for endpoint in endpoints {
                     let attempt = async {
-                        let (control, _w, _events) = handshake(&endpoint, info.clone()).await?;
+                        let (control, _w, _events) = handshake(&qt, &endpoint, info.clone()).await?;
                         // Closed however this ends, timeout included.
                         let _guard = CloseUnlessKept(Some(control.clone()));
                         control.call("server.status", json!({})).await
                     };
-                    match tokio::time::timeout(Duration::from_secs(15), attempt).await {
+                    let timeout = if matches!(endpoint, Endpoint::Ssh { .. }) { 240 } else { 15 };
+                    match tokio::time::timeout(Duration::from_secs(timeout), attempt).await {
                         Ok(Ok(status)) => return Ok(json!({"endpoint": endpoint.display(), "status": status})),
+                        Ok(Err(e @ rex_client::Error::SshApproval(_))) => return Err(e),
                         Ok(Err(e)) => last = e,
                         Err(_) => last = rex_client::Error::Protocol(format!("timed out reaching {}", endpoint.display())),
                     }
@@ -1576,6 +1728,7 @@ impl Hub {
                 }
                 if let Some(slot) = self.slot_mut(&key) {
                     slot.control = None;
+                    slot.forwards.clear();
                     slot.image_ready = false;
                     // Lost before it heard it was parked; it's idle now.
                     if !slot.parked() {
@@ -1586,9 +1739,13 @@ impl Hub {
                 self.publish_hosts();
                 self.dirty.sessions = true;
             }
-            HostMsg::Failed { key, generation, error, missing } => {
+            HostMsg::Failed { key, generation, error, missing, offer_retry } => {
                 if !current(&key, generation, self) {
                     return;
+                }
+                if offer_retry {
+                    let (host, message) = (QString::from(&key), QString::from(&error));
+                    let _ = self.qt.queue(move |ws| ws.ssh_retry(host, message));
                 }
                 if let Some(slot) = self.slot_mut(&key) {
                     // A host we had keeps "reconnecting"; one we never reached is offline.
@@ -1636,6 +1793,8 @@ impl Hub {
                     (QString::from(&key), QString::from(&url), QString::from(&original), QString::from(&error));
                 let _ = self.qt.queue(move |ws| ws.link_ready(key, url, original, forwarded, error));
             }
+            HostMsg::DropProgress(batch, item, percent) => self.drop_progress(batch, item, percent),
+            HostMsg::DropFinished(batch, result) => self.drop_finished(batch, result),
             HostMsg::ImageFinished(result) => {
                 self.invalidate_image_target();
                 let Some(image) = self.image.take() else { return };
@@ -1815,6 +1974,11 @@ impl Hub {
             if id == LOCAL {
                 continue;
             }
+            // A Quick Terminal must not open unrelated SSH sessions or
+            // prompt for approval on hosts it will never display.
+            if super::QUICK.get().is_some_and(|(selected, _)| selected != &id) {
+                continue;
+            }
             seen.insert(id.clone());
             let label = host["label"].as_str().unwrap_or_default().to_string();
             let endpoints: Vec<String> = host["endpoints"]
@@ -1840,6 +2004,13 @@ impl Hub {
                     self.add_slot(id, host, label, endpoints);
                 }
             }
+        }
+        if let Some((host, _)) = super::QUICK.get()
+            && host != LOCAL && !seen.contains(host)
+        {
+            let _ = self.qt.queue(|ws| ws.set_launch_error(QString::from(
+                "The Quick Terminal host is no longer saved. Choose a host in Settings → Interface."
+            )));
         }
         let gone: Vec<String> =
             self.slots.iter().filter(|s| !s.local() && !seen.contains(&s.key)).map(|s| s.key.clone()).collect();
@@ -1918,10 +2089,11 @@ impl Hub {
     }
 
     fn publish_status(&mut self) {
-        let phase = self.slot(&self.active).map(|s| (s.phase, s.missing, s.error.clone()));
+        let phase = status_slot(&self.slots, &self.active).map(|s| (s.phase, s.missing, s.error.clone()));
         let status = match phase {
             Some(("online", _, _)) => "connected".to_string(),
             Some(("reconnecting", _, _)) => "reconnecting".to_string(),
+            Some(("duplicate" | "this_computer", _, _)) => "error: Choose a different Quick Terminal host in Settings.".to_string(),
             Some(("offline", true, _)) => "missing_server".to_string(),
             Some(("offline", false, e)) if !e.is_empty() => format!("error: {e}"),
             _ => "connecting".to_string(),
@@ -1972,6 +2144,7 @@ impl Hub {
         for slot in &self.slots {
             if let Some(cache) = &slot.cache {
                 for (id, info) in &cache.blocks {
+                    if slot.key != self.active && all.contains_key(id) { continue; }
                     let mut info = info.clone();
                     info["host"] = json!(slot.key);
                     all.insert(id.clone(), info);
@@ -2007,9 +2180,11 @@ impl Hub {
             .map(|slot| {
                 json!({
                     "key": slot.key,
+                    "connection": connection_token(slot.generation, slot.connection),
                     "id": if slot.local() { Value::Null } else { json!(slot.key) },
                     "label": slot.label,
                     "local": slot.local(),
+                    "local_files": slot.local_files(),
                     "endpoints": slot.endpoints,
                     "icon": slot.record["icon"],
                     "source": slot.record["source"],
@@ -2057,6 +2232,30 @@ mod image_tests {
             connection: 1, image_ready: true, token: 0, wake: Arc::new(Notify::new()), inbox,
             task: tokio::spawn(std::future::pending::<()>()).abort_handle(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_link_keeps_its_host_even_when_the_same_session_is_already_open_elsewhere() {
+        let mut slots = vec![paste_test_slot("host-a", 7), paste_test_slot("host-b", 8)];
+        assert_eq!(session_slot(&slots, "host-a", "host-b", "session").unwrap().key, "host-b");
+        assert_eq!(session_slot(&slots, "host-b", "", "session").unwrap().key, "host-b");
+        slots[1].cache.as_mut().unwrap().attached.clear();
+        assert!(session_slot(&slots, "host-a", "host-b", "session").is_none());
+        assert!(session_slot(&slots, "host-a", "gone", "session").is_none());
+    }
+
+    #[tokio::test]
+    async fn saved_host_startup_reports_local_failure_until_the_host_list_arrives() {
+        let mut slots = vec![paste_test_slot(LOCAL, 1)];
+        assert!(status_slot(&slots, "remote").is_none());
+        slots[0].phase = "offline";
+        slots[0].missing = true;
+        assert!(status_slot(&slots, "remote").unwrap().missing);
+        slots[0].missing = false;
+        slots[0].error = "connection refused".into();
+        assert_eq!(status_slot(&slots, "remote").unwrap().error, "connection refused");
+        slots.push(paste_test_slot("remote", 2));
+        assert_eq!(status_slot(&slots, "remote").unwrap().phase, "online");
     }
 
     #[tokio::test]

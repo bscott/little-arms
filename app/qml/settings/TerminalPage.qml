@@ -1,5 +1,6 @@
 import QtQuick
 import LittleArms
+import "../SettingsSchema.js" as Schema
 
 // Settings > Terminal: matches Rex for Mac's Typography bar + live preview,
 // Colors, Cursor (with live preview), Keyboard, Resizing, Selection (with live
@@ -24,6 +25,14 @@ Flickable {
         const out = [{ id: "", title: "Default" }];
         for (const s of styles) out.push({ id: s, title: s });
         return out;
+    }
+    function chooseFamily(name) {
+        if (name === Prefs.terminalFontFamily) return;
+        Prefs.terminalFontFamily = name;
+        Prefs.terminalFontStyle = "";
+        Prefs.terminalBoldFace = "";
+        Prefs.terminalItalicFace = "";
+        Prefs.terminalBoldItalicFace = "";
     }
     readonly property var trustedSchemes: {
         try { return JSON.parse(Prefs.terminalTrustedSchemes || "[]"); }
@@ -123,7 +132,7 @@ Flickable {
                                 id: resetFont
                                 text: "Default"
                                 enabled: Prefs.terminalFontFamily !== ""
-                                onClicked: { Prefs.terminalFontFamily = ""; Prefs.terminalFontStyle = ""; }
+                                onClicked: page.chooseFamily("")
                             }
                         }
                         ListView {
@@ -152,7 +161,7 @@ Flickable {
                                     id: fMouse
                                     anchors.fill: parent
                                     hoverEnabled: true
-                                    onClicked: { Prefs.terminalFontFamily = modelData; Prefs.terminalFontStyle = ""; }
+                                    onClicked: page.chooseFamily(modelData)
                                 }
                             }
                         }
@@ -274,11 +283,15 @@ Flickable {
                         }
                         Text {
                             text: "Build complete! (1.24 sec)"
-                            color: Style.t.palette[2]
+                            color: Style.t.palette[Prefs.terminalBoldBright === "always" ||
+                                Prefs.terminalBoldBright === Style.t.mode + "_themes" ? 10 : 2]
                             font.family: page.activeFontFamily
                             font.pixelSize: Math.min(20, page.effectiveFontSize)
                             font.bold: Prefs.terminalBoldItalic === "both" || Prefs.terminalBoldItalic === "bold"
                             font.italic: Prefs.terminalBoldItalic === "both" || Prefs.terminalBoldItalic === "italic"
+                            font.styleName: Prefs.terminalBoldItalic === "both" ? Prefs.terminalBoldItalicFace
+                                : Prefs.terminalBoldItalic === "bold" ? Prefs.terminalBoldFace
+                                : Prefs.terminalBoldItalic === "italic" ? Prefs.terminalItalicFace : Prefs.terminalFontStyle
                             font.letterSpacing: Prefs.terminalCharacterSpacing
                             renderType: Text.NativeRendering
                         }
@@ -288,7 +301,7 @@ Flickable {
 
             SettingRow {
                 title: "Advanced font settings"
-                desc: "Character spacing, ligatures, bold/italic, and font smoothing."
+                desc: "Font faces, character spacing, ligatures, bold and italic, and font smoothing."
                 spec: ({ control: "link", page: "terminal:fonts" })
                 onLinkActivated: p => page.navigate(p)
             }
@@ -297,6 +310,7 @@ Flickable {
         // Colors
         SettingGroup {
             title: "Colors"
+            SettingRow { spec: Schema.row("terminalBoldBright") }
             SettingRow {
                 title: "Improve text contrast"
                 desc: "Adjust unreadable text against its background."
@@ -344,9 +358,10 @@ Flickable {
                             Rectangle {
                                 color: Style.t.accent
                                 x: 0
-                                y: Prefs.terminalCursorStyle === "underline" ? parent.height - 2 : 0
-                                width: Prefs.terminalCursorStyle === "bar" ? 2 : parent.width
-                                height: Prefs.terminalCursorStyle === "underline" ? 2 : parent.height
+                                y: Prefs.terminalCursorStyle === "underline" ? parent.height - height : 0
+                                width: Prefs.terminalCursorStyle === "bar" ? Prefs.terminalCursorThickness : parent.width
+                                height: Prefs.terminalCursorStyle === "underline" ? Prefs.terminalCursorThickness : parent.height
+                                radius: Prefs.terminalCursorRounded ? Math.min(width / 2, height / 2, 2) : 0
                             }
                         }
                     }
@@ -360,6 +375,9 @@ Flickable {
                     onPicked: id => Prefs.terminalCursorStyle = id
                 }
             }
+            SettingRow { spec: Schema.row("terminalCursorThickness") }
+            SettingRow { spec: Schema.row("terminalCursorRounded") }
+            SettingRow { spec: Schema.row("terminalCursorSmooth") }
             SettingRow {
                 title: "Blink speed"
                 SettingMenu {
@@ -497,6 +515,19 @@ Flickable {
             }
         }
 
+        SettingGroup {
+            title: "Permissions"
+            SettingRow {
+                title: "Clipboard read access"
+                desc: "Allow programs in the focused pane to request clipboard text with OSC 52."
+                SettingMenu {
+                    choices: [{ id: "ask", title: "Ask First" }, { id: "allow", title: "Allow" }, { id: "deny", title: "Deny" }]
+                    value: Prefs.clipboardReadAccess
+                    onPicked: id => Prefs.clipboardReadAccess = id
+                }
+            }
+        }
+
         // Links
         SettingGroup {
             title: "Links"
@@ -544,6 +575,11 @@ Flickable {
                     onToggled: on => Prefs.prefersGeneratedTitles = on
                 }
             }
+        }
+
+        SettingGroup {
+            title: "New Sessions"
+            SettingRow { spec: Schema.row("terminalDefaultFolder") }
         }
 
         // Shell

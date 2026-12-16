@@ -31,6 +31,9 @@ pub struct Welcome {
     pub protocol: String,
     #[serde(default)]
     pub api_revision: u32,
+    /// Highest revision supported by the server, even if we requested an older one.
+    #[serde(default)]
+    pub api_server_revision: u32,
     #[serde(default)]
     pub client: Option<Value>,
 }
@@ -133,6 +136,7 @@ impl Hangup {
 /// one WebSocket.
 #[derive(Clone)]
 pub struct Control {
+    server_revision: u32,
     out: mpsc::UnboundedSender<Message>,
     pending: Pending,
     next_id: Arc<AtomicU64>,
@@ -156,12 +160,33 @@ impl Control {
         endpoint: &Endpoint,
         info: ClientInfo,
     ) -> Result<(Control, Welcome, mpsc::UnboundedReceiver<Event>)> {
-        let ws = endpoint.websocket("/api/control", "rex.control.v1").await?;
+        Self::connect_with_auth(endpoint, info, None).await
+    }
+
+    /// A desktop client may provide a single interactive OpenSSH attempt.
+    pub async fn connect_with_auth(
+        endpoint: &Endpoint, info: ClientInfo, auth: Option<crate::SshAuth>,
+    ) -> Result<(Control, Welcome, mpsc::UnboundedReceiver<Event>)> {
+        Self::hello(endpoint, info, API_REVISION, auth).await
+    }
+
+    /// Open a separate connection for methods requiring a newer revision.
+    /// This leaves the workspace's calls and event stream at API_REVISION.
+    pub async fn connect_at_revision(
+        endpoint: &Endpoint, info: ClientInfo, revision: u32,
+    ) -> Result<(Control, Welcome, mpsc::UnboundedReceiver<Event>)> {
+        Self::hello(endpoint, info, revision, None).await
+    }
+
+    async fn hello(
+        endpoint: &Endpoint, info: ClientInfo, revision: u32, auth: Option<crate::SshAuth>,
+    ) -> Result<(Control, Welcome, mpsc::UnboundedReceiver<Event>)> {
+        let ws = endpoint.websocket_with_auth("/api/control", "rex.control.v1", auth).await?;
         let (mut sink, mut source) = ws.split();
 
         let hello = json!({
             "type": "hello",
-            "api_revision": API_REVISION,
+            "api_revision": revision,
             "client": info,
         });
         sink.send(Message::text(hello.to_string())).await?;
@@ -328,6 +353,7 @@ impl Control {
         });
 
         let control = Control {
+            server_revision: welcome.api_server_revision.max(welcome.api_revision),
             out: out_tx,
             pending,
             next_id: Arc::new(AtomicU64::new(1)),
@@ -336,6 +362,11 @@ impl Control {
             written,
         };
         Ok((control, welcome, event_rx))
+    }
+
+    /// Capabilities of this server, which may be newer than our negotiated API.
+    pub fn server_revision(&self) -> u32 {
+        self.server_revision
     }
 
     /// Call a method and wait for its result.

@@ -374,16 +374,6 @@ Item {
         if (c) c.flashCopy();
     }
 
-    function scrollBlockPages(blockId, pages) {
-        const c = cardFor(blockId);
-        if (c) c.scrollPages(pages);
-    }
-
-    function scrollBlockToBottom(blockId) {
-        const c = cardFor(blockId);
-        if (c) c.scrollToBottom();
-    }
-
     function hasBlock(blockId) {
         for (let i = 0; i < panes.count; i++)
             if (panes.get(i).blockId === blockId) return true;

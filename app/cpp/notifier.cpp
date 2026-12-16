@@ -251,6 +251,15 @@ QStringList Notifier::fontStyles(const QString &family) const
     return styles;
 }
 
+void Notifier::clipboardRequest(const QString &blockId, const QString &connection, bool bell)
+{
+    std::lock_guard lock(g_mutex);
+    if (Notifier *n = g_notifier)
+        QMetaObject::invokeMethod(n, [n, blockId, connection, bell] {
+            emit n->clipboardRequested(blockId, connection, bell);
+        }, Qt::QueuedConnection);
+}
+
 void Notifier::terminalNotification(const QString &blockId, const QString &title, const QString &body)
 {
     // Created by QML on the GUI thread at startup; never create it here.

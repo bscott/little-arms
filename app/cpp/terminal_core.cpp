@@ -265,8 +265,24 @@ void TerminalCore::installCallbacks()
         && imageLimit == 0)
         ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, nullptr);
     ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_USERDATA, this);
+    ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
+                         reinterpret_cast<const void *>(&TerminalCore::onClipboardRead));
+    ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                         reinterpret_cast<const void *>(&TerminalCore::onPtyWrite));
     ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
                          reinterpret_cast<const void *>(&TerminalCore::onDesktopNotification));
+}
+
+// Ghostty calls its read handler synchronously under the decoder lock.
+// Leaving it unanswered makes Ghostty emit an empty reply. Intercept only
+// that exact OSC 52 envelope, preserving BEL vs ST. All other PTY writes
+// (including device responses) remain Rex's responsibility.
+void TerminalCore::onPtyWrite(GhosttyTerminal, void *userdata, const uint8_t *bytes, size_t len)
+{
+    auto *core = static_cast<TerminalCore *>(userdata);
+    const QByteArrayView data(reinterpret_cast<const char *>(bytes), qsizetype(len));
+    if (core && (data == "\x1b]52;c;\a" || data == "\x1b]52;c;\x1b\\"))
+        Notifier::clipboardRequest(core->m_blockId, core->m_connectionToken, data.endsWith('\a'));
 }
 
 void TerminalCore::onDesktopNotification(GhosttyTerminal, void *userdata, const GhosttyTerminalDesktopNotification *n)

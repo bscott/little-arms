@@ -6,8 +6,14 @@ Comment=Native Linux client for Rex
 Exec=little-arms %U
 Icon=little-arms
 Terminal=false
+MimeType=x-scheme-handler/rex;
+Actions=QuickTerminal;
 Categories=System;TerminalEmulator;
 Keywords=rex;terminal;shell;multiplexer;tmux;ssh;
 StartupWMClass=little-arms
 StartupNotify=true
 X-TerminalArgExec=-e
+
+[Desktop Action QuickTerminal]
+Name=Toggle Quick Terminal
+Exec=little-arms --quick-terminal

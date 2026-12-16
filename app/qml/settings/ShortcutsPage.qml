@@ -28,6 +28,7 @@ Flickable {
     readonly property var claimedChords: {
         const m = {};
         for (const k in overrides) {
+            if (k.startsWith("client.list.")) continue;
             const ck = Actions.chordKey(overrides[k]);
             if (ck) m[ck] = k;
         }
@@ -56,7 +57,7 @@ Flickable {
         const ck = Actions.chordKey(chord);
         if (ck) {
             for (const other in next) {
-                if (other !== actionName && Actions.chordKey(next[other]) === ck)
+                if (other !== actionName && other.startsWith("client.list.") === actionName.startsWith("client.list.") && Actions.chordKey(next[other]) === ck)
                     delete next[other];
             }
         }
@@ -86,7 +87,7 @@ Flickable {
         const at = {};
         const add = (category, name, title, defaultKeys, recordable) => {
             const keys = recordable ? page.effectiveKeys(name, defaultKeys) : defaultKeys;
-            const hay = (title + " " + keys + " " + category + " " + (name || "")).toLowerCase();
+            const hay = (title + " " + Actions.synonyms(name) + " " + keys + " " + category + " " + (name || "")).toLowerCase();
             if (f && hay.indexOf(f) < 0) return;
             if (!(category in at)) {
                 at[category] = out.length;

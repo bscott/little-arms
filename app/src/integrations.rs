@@ -63,15 +63,16 @@ impl qobject::Integrations {
         let qt = self.qt_thread();
         std::thread::spawn(move || {
             let mut error = String::new();
+            let rex = rex_client::local_rex_program();
             if let Some(args) = change {
                 // Files only: never start a server just to change them.
-                match Command::new("rex").args(args).arg("--autostart=false").output() {
+                match Command::new(&rex).args(args).arg("--autostart=false").output() {
                     Ok(out) if !out.status.success() => error = String::from_utf8_lossy(&out.stderr).trim().to_string(),
                     Err(e) => error = format!("couldn't run rex: {e}"),
                     _ => {}
                 }
             }
-            let status = match Command::new("rex").args(["skill", "status", "--json", "--autostart=false"]).output() {
+            let status = match Command::new(&rex).args(["skill", "status", "--json", "--autostart=false"]).output() {
                 Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
                 Ok(out) => {
                     if error.is_empty() {

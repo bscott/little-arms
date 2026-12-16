@@ -11,8 +11,8 @@ mod upload;
 pub use control::{ClientInfo, Control, Event, Hangup, Welcome, API_REVISION, CALL_TIMEOUT};
 pub use data::{open_terminal_stream, TerminalStream};
 pub use endpoint::{ensure_local_server, local_endpoints, local_rex_program, local_socket_path, wait_for_local_server};
-pub use transport::{probe_ssh_agent, set_ssh_agent, Endpoint};
-pub use upload::{upload_terminal, UploadError};
+pub use transport::{probe_ssh_agent, set_ssh_agent, Endpoint, SshAuth};
+pub use upload::{upload_archive, upload_terminal, UploadError};
 
 /// Errors from talking to a Rex server.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +25,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("protocol: {0}")]
     Protocol(String),
+    #[error("SSH {0}. Retry to connect again.")]
+    SshApproval(&'static str),
     #[error("Rex server (rex) is not installed")]
     LocalServerMissing,
     #[error("{method} failed: {code} ({status}): {message}")]

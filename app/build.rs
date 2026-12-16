@@ -7,6 +7,7 @@ const QML: &[&str] = &[
     "qml/SessionPicker.qml",
     "qml/PaneArea.qml",
     "qml/PaneCard.qml",
+    "qml/FileDrop.qml",
     "qml/CommandPalette.qml",
     "qml/ContextMenu.qml",
     "qml/LeaderHint.qml",
@@ -37,7 +38,10 @@ const QML: &[&str] = &[
     "qml/settings/TerminalPage.qml",
     "qml/settings/NotificationsPage.qml",
     "qml/HostSheet.qml",
+    "qml/SshPrompt.qml",
     "qml/settings/ServerPage.qml",
+    "qml/settings/Devices.qml",
+    "qml/settings/QrCode.qml",
     "qml/settings/RemoteHostsPage.qml",
 ];
 
@@ -106,12 +110,14 @@ fn main() {
         .qml_files(SINGLETONS.iter().map(|f| QmlFile::from(*f).singleton(true)));
     let builder = CxxQtBuilder::new_qml_module(module)
         .qt_module("Quick")
+        .qt_module("DBus")
         .qrc("resources/brand.qrc")
         .qrc_resources(JS.iter().copied())
         .qrc_resources(glyphs.iter().map(String::as_str))
         .files(["src/integrations.rs", "src/platform.rs", "src/terminal_ffi.rs", "src/theme.rs", "src/workspace.rs"])
-        .cpp_files(["cpp/clipboard_image.cpp", "cpp/kitty_images.cpp", "cpp/link_detect.cpp", "cpp/notifier.cpp", "cpp/platform.cpp", "cpp/terminal_core.cpp", "cpp/terminal_item.cpp", "cpp/xkb_keymap.cpp"])
+        .cpp_files(["cpp/desktop.cpp", "cpp/clipboard_image.cpp", "cpp/kitty_images.cpp", "cpp/link_detect.cpp", "cpp/notifier.cpp", "cpp/platform.cpp", "cpp/terminal_core.cpp", "cpp/terminal_item.cpp", "cpp/xkb_keymap.cpp"])
         .cpp_file(CppFile::from("cpp/clipboard_image.h").moc_arguments(MocArguments::default().uri("LittleArms")))
+        .cpp_file(CppFile::from("cpp/desktop.h").moc_arguments(MocArguments::default().uri("LittleArms")))
         .cpp_file(CppFile::from("cpp/notifier.h").moc_arguments(MocArguments::default().uri("LittleArms")))
         .cpp_file(CppFile::from("cpp/terminal_item.h").moc_arguments(MocArguments::default().uri("LittleArms")))
         .include_dir("cpp");

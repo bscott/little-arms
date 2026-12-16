@@ -19,6 +19,14 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::{Error, Result};
 
+/// For a single control handshake. OpenSSH invokes the client executable
+/// as its askpass helper. Only the UI that started the attempt gets its
+/// process ID (to check the helper's parent) and approval messages.
+pub struct SshAuth {
+    pub socket: PathBuf,
+    pub started: tokio::sync::oneshot::Sender<(u32, tokio::process::ChildStderr)>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct SshAgentConfig {
     /// "system", "custom", or "none".
@@ -295,9 +303,15 @@ impl Endpoint {
     /// Open a WebSocket to `path` (such as `/api/control`) asking for
     /// `subprotocol`.
     pub(crate) async fn websocket(&self, path: &str, subprotocol: &'static str) -> Result<WebSocketStream<BoxIo>> {
+        self.websocket_with_auth(path, subprotocol, None).await
+    }
+
+    pub(crate) async fn websocket_with_auth(
+        &self, path: &str, subprotocol: &'static str, auth: Option<SshAuth>,
+    ) -> Result<WebSocketStream<BoxIo>> {
         let (io, url, account): (BoxIo, String, Option<String>) = match self {
             Endpoint::Unix(socket) => (Box::new(UnixStream::connect(socket).await?), format!("ws://localhost{path}"), None),
-            Endpoint::Ssh { .. } => (Box::new(self.ssh_stdio().await?), format!("ws://localhost{path}"), None),
+            Endpoint::Ssh { .. } => (Box::new(self.ssh_stdio(auth).await?), format!("ws://localhost{path}"), None),
             Endpoint::Web { base } => {
                 let (tls, rest) = match base.strip_prefix("https://") {
                     Some(h) => (true, h),
@@ -332,7 +346,7 @@ impl Endpoint {
         Ok(ws)
     }
 
-    async fn ssh_stdio(&self) -> Result<ChildIo> {
+    async fn ssh_stdio(&self, auth: Option<SshAuth>) -> Result<ChildIo> {
         let Endpoint::Ssh { target, port, socket } = self else { unreachable!() };
         // Parsing already checked these; check again so a hand-built
         // endpoint can't slip an option or a shell command past ssh.
@@ -360,8 +374,16 @@ impl Endpoint {
             }
             _ => {}
         }
+        if let Some(auth) = &auth {
+            cmd.env("SSH_ASKPASS", std::env::current_exe()?)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("LITTLE_ARMS_ASKPASS_SOCKET", &auth.socket)
+                .args(["-o", "NumberOfPasswordPrompts=1", "-o", "ConnectTimeout=15"]);
+        } else {
+            // Data channels must never initiate their own prompts.
+            cmd.args(["-o", "BatchMode=yes"]);
+        }
         cmd.arg("-T")
-            .args(["-o", "BatchMode=yes"])
             .args(["-o", "ServerAliveInterval=15"])
             .args(["-o", "ControlMaster=auto"])
             .args(["-o", "ControlPersist=60"])
@@ -378,13 +400,18 @@ impl Endpoint {
             .arg(remote_command(socket.as_deref()))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            // Approval URLs can be private. Only the initiating UI sees them.
+            .stderr(if auth.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| Error::Protocol(format!("couldn't run ssh: {e}")))?;
         let stdin = child.stdin.take().ok_or_else(|| Error::Protocol("ssh stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| Error::Protocol("ssh stdout".into()))?;
-        let stderr = child.stderr.take();
-        Ok(ChildIo { child, stdin, stdout, stderr })
+        if let Some(auth) = auth {
+            let pid = child.id().ok_or(Error::Closed)?;
+            let stderr = child.stderr.take().ok_or_else(|| Error::Protocol("ssh stderr".into()))?;
+            auth.started.send((pid, stderr)).map_err(|_| Error::Closed)?;
+        }
+        Ok(ChildIo { child, stdin, stdout })
     }
 }
 
@@ -845,24 +872,10 @@ pub(crate) struct ChildIo {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
-    stderr: Option<tokio::process::ChildStderr>,
-}
-
-impl ChildIo {
-    /// Forward ssh's own complaints (host key, auth) to our stderr.
-    fn drain_stderr(&mut self) {
-        if let Some(mut err) = self.stderr.take() {
-            tokio::spawn(async move {
-                let mut sink = tokio::io::stderr();
-                let _ = tokio::io::copy(&mut err, &mut sink).await;
-            });
-        }
-    }
 }
 
 impl AsyncRead for ChildIo {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        self.drain_stderr();
         Pin::new(&mut self.stdout).poll_read(cx, buf)
     }
 }
@@ -987,7 +1000,7 @@ mod tests {
         // Built by hand, past the parser: ssh_stdio checks again.
         let ep = Endpoint::Ssh { target: "-oProxyCommand=x".into(), port: None, socket: None };
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        assert!(rt.block_on(ep.ssh_stdio()).is_err());
+        assert!(rt.block_on(ep.ssh_stdio(None)).is_err());
     }
 
     /// Run `cmd` the way the remote login shell would, with `rex` stubbed

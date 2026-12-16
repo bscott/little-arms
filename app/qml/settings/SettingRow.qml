@@ -10,14 +10,17 @@ Item {
     property string title: spec ? spec.title : ""
     // Notification switches can't do anything without notify-send.
     readonly property bool unavailable: !!spec && !!spec.needsNotifySend && !Notifier.available
-    property string desc: spec ? (spec.desc || "") + (unavailable ? " Needs notify-send from libnotify, which isn't installed." : "") : ""
+    readonly property bool fixedUndo: !!spec && spec.key === "undoCloseSeconds"
+        && !Remote.supportsUndoTime(Workspace.hostKey)
+    property string desc: spec ? (spec.desc || "") + (unavailable ? " Needs notify-send from libnotify, which isn't installed." : "")
+        + (fixedUndo ? " This server only supports Off or one minute." : "") : ""
     property bool lit: false
     // A value the control won't save, and why, shown under the description.
     property string problem: ""
     default property alias trailing: slot.data
     signal linkActivated(string page)
 
-    readonly property var value: spec && spec.key ? Prefs[spec.key] : undefined
+    readonly property var value: spec && spec.control === "login" ? Desktop.atLogin : spec && spec.key ? Prefs[spec.key] : undefined
     function set(v) { if (spec && spec.key) Prefs[spec.key] = v; }
 
     width: parent ? parent.width : 400
@@ -64,6 +67,7 @@ Item {
         Text {
             width: parent.width
             text: row.title
+            textFormat: Text.PlainText
             color: Style.t.text
             font.family: Style.uiFont
             font.pixelSize: 13
@@ -74,6 +78,7 @@ Item {
             visible: !!row.desc
             width: parent.width
             text: row.desc
+            textFormat: Text.PlainText
             color: Style.t.textSecondary
             font.family: Style.uiFont
             font.pixelSize: 11
@@ -114,10 +119,14 @@ Item {
             enabled: !row.unavailable
             opacity: row.unavailable ? 0.45 : 1
             sourceComponent: {
+                if (row.fixedUndo) return fixedUndoControl;
                 switch (row.spec ? row.spec.control : "") {
+                case "host": return hostControl;
+                case "login": return loginControl;
                 case "switch": return switchControl;
                 case "segmented": return segmentedControl;
                 case "menu": return menuControl;
+                case "face": return faceControl;
                 case "slider": return sliderControl;
                 case "stepper": return stepperControl;
                 case "link": return linkControl;
@@ -129,6 +138,25 @@ Item {
     }
 
     Component {
+        id: hostControl
+        SettingMenu {
+            choices: [{id: "local", title: "This Computer"}].concat(Remote.remoteHosts
+                .filter(h => h.state !== "duplicate" && h.state !== "this_computer")
+                .map(h => ({ id: h.key, title: Remote.hostName(h) })))
+            value: row.value
+            onPicked: id => { if (id !== row.value) { Prefs.quickSessionId = ""; row.set(id); } }
+        }
+    }
+    Component {
+        id: loginControl
+        SettingSwitch {
+            checked: Desktop.atLogin
+            onToggled: enabled => {
+                row.problem = Desktop.setAtLogin(enabled) ? "" : "Couldn’t update the autostart entry.";
+            }
+        }
+    }
+    Component {
         id: switchControl
         SettingSwitch { checked: !!row.value; onToggled: c => row.set(c) }
     }
@@ -139,6 +167,23 @@ Item {
     Component {
         id: menuControl
         SettingMenu { choices: row.spec.choices; value: row.value; onPicked: id => row.set(id) }
+    }
+    Component {
+        id: faceControl
+        SettingMenu {
+            choices: [{ id: "", title: "Automatic" }].concat(
+                Notifier.fontStyles(Style.monoFont).map(face => ({ id: face, title: face })))
+            value: row.value
+            onPicked: id => row.set(id)
+        }
+    }
+    Component {
+        id: fixedUndoControl
+        SettingSegmented {
+            choices: [{ id: "0", title: "Off" }, { id: "60", title: "1 min" }]
+            value: row.value > 0 ? "60" : "0"
+            onPicked: id => row.set(Number(id))
+        }
     }
     Component {
         id: sliderControl

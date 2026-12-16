@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
@@ -252,6 +253,27 @@ pub(super) struct Opened {
 }
 
 impl Forwards {
+    pub(super) fn list(&self) -> Vec<(String, String, String)> {
+        let inner = self.0.lock().unwrap();
+        inner.by_target.iter().map(|(target, entry)| {
+            let local = match &*entry.phase.borrow() {
+                Phase::Listening(local) => local.clone(),
+                _ => "Starting…".to_owned(),
+            };
+            (entry.id.to_string(), target.clone(), local)
+        }).collect()
+    }
+
+    /// Drop only the listeners selected in the palette. A new forward to the
+    /// same host and port may already have replaced one that disappeared.
+    pub(super) fn stop(&self, id: &str) {
+        self.0.lock().unwrap().by_target.retain(|_, e| e.id.to_string() != id);
+    }
+
+    pub(super) fn clear(&self) {
+        self.0.lock().unwrap().by_target.clear();
+    }
+
     /// Stop every forward and refuse new ones.
     pub(super) fn close(&self) {
         let mut inner = self.0.lock().unwrap();
@@ -262,14 +284,29 @@ impl Forwards {
     /// Forward `link` (from `url`) through the server at `server`, keeping the
     /// forward's block in `session`, and give back the URL to open.
     pub(super) async fn open(&self, server: &str, session: Option<&str>, url: &str, link: &Link) -> Result<Opened, String> {
-        let target = link.target();
-        let (mut phase, new) = {
+        let (authority, new, _) = self.start(server, session, &link.target(), None).await?;
+        Ok(Opened { url: link.rewrite(url, &link.local_authority(&authority)), new })
+    }
+
+    /// The external URL must stay unchanged. Bind the requested loopback port
+    /// before launching the browser, even if rex chooses a different local port.
+    pub(super) async fn callback(&self, server: &str, session: Option<&str>, host: &str, port: u16) -> Result<(String, String), String> {
+        let (bind, target) = callback_target(host, port)?;
+        let listener = TcpListener::bind((bind, port)).await
+            .map_err(|_| format!("Can't listen on {bind}:{port} for sign-in."))?;
+        let (address, _, id) = self.start(server, session, &target, Some(listener)).await?;
+        Ok((address, id.to_string()))
+    }
+
+    async fn start(&self, server: &str, session: Option<&str>, destination: &str, callback: Option<TcpListener>) -> Result<(String, bool, u64), String> {
+        let target = if callback.is_some() { format!("Sign-in {destination}") } else { destination.to_string() };
+        let (mut phase, new, id) = {
             let mut inner = self.0.lock().unwrap();
             if inner.closed {
                 return Err("the host was removed".into());
             }
             match inner.by_target.get(&target) {
-                Some(entry) => (entry.phase.clone(), false),
+                Some(entry) => (entry.phase.clone(), false, entry.id),
                 None => {
                     let id = inner.next;
                     inner.next += 1;
@@ -277,21 +314,23 @@ impl Forwards {
                     // any userinfo can hold secrets, and a child's arguments
                     // are readable by anyone on this computer for as long as
                     // the forward runs. The full URL stays here.
+                    let program = rex_client::local_rex_program();
                     #[cfg(test)]
-                    let child = spawn(inner.program.as_deref().unwrap_or("rex".as_ref()), server, session, &target)?;
-                    #[cfg(not(test))]
-                    let child = spawn("rex".as_ref(), server, session, &target)?;
+                    let program = inner.program.clone().unwrap_or(program);
+                    let child = spawn(&program, server, session, destination)?;
                     let (tx, rx) = watch::channel(Phase::Starting);
                     let (stop, stopped) = oneshot::channel();
                     inner.by_target.insert(target.clone(), Entry { id, phase: rx.clone(), _stop: stop });
-                    tokio::spawn(supervise(child, tx, stopped, Arc::downgrade(&self.0), target.clone(), id));
-                    (rx, true)
+                    tokio::spawn(supervise(child, tx, stopped, Arc::downgrade(&self.0), target.clone(), id, callback));
+                    (rx, true, id)
                 }
             }
         };
         let phase = phase.wait_for(|p| !matches!(p, Phase::Starting)).await.map(|p| p.clone());
         match phase {
-            Ok(Phase::Listening(authority)) => Ok(Opened { url: link.rewrite(url, &link.local_authority(&authority)), new }),
+            Ok(Phase::Listening(authority)) if self.0.lock().unwrap().by_target.get(&target).is_some_and(|e| e.id == id) => {
+                Ok((authority, new, id))
+            }
             Ok(Phase::Failed(error)) => Err(error),
             // Closed while it started.
             _ => Err("the forward closed".into()),
@@ -332,6 +371,7 @@ async fn supervise(
     inner: std::sync::Weak<Mutex<Inner>>,
     target: String,
     id: u64,
+    callback: Option<TcpListener>,
 ) {
     let forget = || {
         if let Some(inner) = inner.upgrade() {
@@ -374,7 +414,8 @@ async fn supervise(
         let _ = phase.send(Phase::Failed(message));
         return;
     };
-    let _ = phase.send(Phase::Listening(authority));
+    let local = callback.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.to_string());
+    let _ = phase.send(Phase::Listening(local.unwrap_or_else(|| authority.clone())));
     // Keep its pipes drained so it never blocks writing.
     tokio::spawn(async move {
         let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
@@ -385,8 +426,40 @@ async fn supervise(
     tokio::select! {
         _ = child.wait() => {}
         _ = &mut stop => terminate(&mut child).await,
+        _ = async {
+            if let Some(listener) = callback {
+                let _ = tokio::time::timeout(Duration::from_secs(300), relay_callback(listener, &authority)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => terminate(&mut child).await,
     }
     forget();
+}
+
+fn callback_target(host: &str, port: u16) -> Result<(&'static str, String), String> {
+    if port != 0 {
+        match host {
+            "localhost" | "127.0.0.1" => return Ok(("127.0.0.1", format!("{host}:{port}"))),
+            "::1" | "[::1]" => return Ok(("::1", format!("[::1]:{port}"))),
+            _ => {}
+        }
+    }
+    Err("A sign-in callback requires a loopback address and port.".into())
+}
+
+/// Ignore speculative browser connects that close without a request. No URL
+/// parameters or HTTP content are inspected or recorded.
+async fn relay_callback(listener: TcpListener, authority: &str) -> std::io::Result<()> {
+    loop {
+        let (mut incoming, _) = listener.accept().await?;
+        if !matches!(tokio::time::timeout(Duration::from_secs(3), incoming.peek(&mut [0])).await, Ok(Ok(1))) {
+            continue;
+        }
+        let mut outbound = TcpStream::connect(authority).await?;
+        tokio::io::copy_bidirectional(&mut incoming, &mut outbound).await?;
+        return Ok(());
+    }
 }
 
 /// SIGTERM first, so rex closes the forward's block on the server; then
@@ -402,6 +475,75 @@ async fn terminate(child: &mut Child) {
     if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
         let _ = child.kill().await;
     }
+}
+
+/// Prepare a URL for the desktop on the connection that sent the request.
+/// A remote file is copied only after the user has approved that one file.
+pub(super) async fn prepare(
+    forwards: Forwards, server: String, local: bool, request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let url = request["url"].as_str().ok_or("Missing URL.")?;
+    let scheme = scheme_of(url).ok_or("Expected an absolute URL.")?;
+    if url.len() > 16384 || url.chars().any(char::is_control) || url.contains('\\') {
+        return Err("Invalid URL.".into());
+    }
+    let session = request["session"].as_str().filter(|s| !s.is_empty());
+    if scheme == "file" {
+        if request["confirmed"] != true { return Err("Opening a file requires approval.".into()); }
+        let path = file_path(url)?;
+        let path = if local { path } else { download(&server, &path).await? };
+        return Ok(json!({"file":path}));
+    }
+    if matches!(scheme.as_str(), "http" | "https") {
+        let link = Link::parse(url).ok_or("Invalid web address.")?;
+        if !local && link.is_local_web() {
+            let opened = forwards.open(&server, session, url, &link).await?;
+            return Ok(json!({"url":opened.url, "forwarded":opened.new}));
+        }
+        let callback = &request["forward"];
+        if !local && !callback.is_null() {
+            let host = callback["host"].as_str().ok_or("Missing callback address.")?;
+            let port = callback["port"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or("Invalid callback port.")?;
+            let (listener, id) = forwards.callback(&server, session, host, port).await?;
+            return Ok(json!({"url":url, "callback":listener, "callback_id":id}));
+        }
+    }
+    Ok(json!({"url":url}))
+}
+
+fn file_path(url: &str) -> Result<String, String> {
+    let rest = url.split_once("://").ok_or("Missing file path.")?.1;
+    let (host, path) = rest.split_once('/').ok_or("Expected an absolute file path.")?;
+    let path = super::percent_decode(path);
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) || path.is_empty()
+        || path.chars().any(char::is_control) || rest.contains(['?', '#']) || path.contains(['*','?','[','\\'])
+        || path.split('/').any(|s| matches!(s, "." | ".." | ""))
+    {
+        return Err("Expected a single absolute file path.".into());
+    }
+    Ok(format!("/{path}"))
+}
+
+async fn download(server: &str, path: &str) -> Result<String, String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::fs;
+    let name = path.rsplit('/').next().ok_or("Missing file name.")?;
+    let dir = std::env::temp_dir().join(format!("little-arms-{}", std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map_err(|_| "Can't allocate a temporary download.")?.trim()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|_| "Can't create a private download folder.")?;
+    let dest = dir.join(name);
+    let copy = Command::new(rex_client::local_rex_program()).arg(format!("--server={server}")).args(["--autostart=false", "cp", "--"])
+        .arg(format!(":{path}")).arg(&dest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .kill_on_drop(true).status();
+    if !matches!(tokio::time::timeout(Duration::from_secs(120), copy).await, Ok(Ok(s)) if s.success())
+        || !fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file())
+        || fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).is_err()
+    {
+        let _ = fs::remove_dir_all(dir);
+        return Err("Couldn't copy that file from the remote server.".into());
+    }
+    Ok(dest.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -438,6 +580,45 @@ mod tests {
         let link = Link::parse("http://127.1:3000/x").unwrap();
         assert!(link.is_local_web());
         assert_eq!(link.target(), "127.0.0.1:3000");
+    }
+
+    #[tokio::test]
+    async fn sign_in_is_loopback_only_and_finishes_after_one_request() {
+        use tokio::io::AsyncWriteExt;
+        for host in ["example.org", "0.0.0.0", "localhost:80", "::", "127.0.0.1/path"] {
+            assert!(callback_target(host, 80).is_err());
+        }
+        assert!(callback_target("localhost", 0).is_err());
+        let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = local.local_addr().unwrap();
+        let dest = remote.local_addr().unwrap().to_string();
+        let relay = tokio::spawn(async move { relay_callback(local, &dest).await });
+        drop(TcpStream::connect(addr).await.unwrap());
+        let mut browser = TcpStream::connect(addr).await.unwrap();
+        browser.write_all(b"abc").await.unwrap();
+        browser.shutdown().await.unwrap();
+        let (mut service, _) = remote.accept().await.unwrap();
+        let mut request = String::new();
+        service.read_to_string(&mut request).await.unwrap();
+        assert_eq!(request, "abc");
+        service.write_all(b"ok").await.unwrap();
+        service.shutdown().await.unwrap();
+        let mut response = String::new();
+        browser.read_to_string(&mut response).await.unwrap();
+        assert_eq!(response, "ok");
+        relay.await.unwrap().unwrap();
+        assert!(TcpStream::connect(addr).await.is_err());
+    }
+
+    #[test]
+    fn file_links_name_one_absolute_file() {
+        assert_eq!(file_path("file:///tmp/a%20b.pdf").unwrap(), "/tmp/a b.pdf");
+        assert_eq!(file_path("file://localhost/etc/hosts").unwrap(), "/etc/hosts");
+        for url in ["file://elsewhere/tmp/f", "file:///tmp/../foo", "file:///tmp/%2e%2e/foo",
+                    "file:///tmp/%2a", "file:///tmp/%00", "file:///tmp/list?glob", "file:relative", "file:///tmp/"] {
+            assert!(file_path(url).is_err(), "{url}");
+        }
     }
 
     #[test]
@@ -522,15 +703,25 @@ while :; do sleep 0.05; done
             assert_eq!(err, "no such port");
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(!forwards.0.lock().unwrap().by_target.contains_key("localhost:9"));
+            // Stop one listener, then reuse the target. A stale palette
+            // entry must never close its replacement or another listener.
+            let other = "http://localhost:5174/";
+            forwards.open("ssh://box", None, other, &Link::parse(other).unwrap()).await.unwrap();
+            let (id, _, _) = forwards.list().into_iter().find(|(_, t, _)| t == "localhost:5174").unwrap();
+            forwards.stop(&id);
+            assert_eq!(forwards.list().len(), 1);
+            assert!(forwards.open("ssh://box", None, other, &Link::parse(other).unwrap()).await.unwrap().new);
+            forwards.stop(&id);
+            assert_eq!(forwards.list().len(), 2);
             // Closing stops the running forward with SIGTERM and refuses more.
             forwards.close();
             for _ in 0..100 {
-                if dir.join("terms").exists() {
+                if std::fs::read_to_string(dir.join("terms")).is_ok_and(|s| s.lines().count() == 3) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert_eq!(std::fs::read_to_string(dir.join("terms")).unwrap().trim(), "term");
+            assert_eq!(std::fs::read_to_string(dir.join("terms")).unwrap().lines().count(), 3);
             assert!(forwards.open("ssh://box", None, url, &link).await.is_err());
         });
         let _ = std::fs::remove_dir_all(&dir);

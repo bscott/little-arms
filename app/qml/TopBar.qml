@@ -31,6 +31,7 @@ Item {
     signal navForwardRequested()
     readonly property bool pointerHovered: barHover.hovered || activityPopover.visible
     HoverHandler { id: barHover }
+    ContextMenu { id: tabMenu }
 
     implicitHeight: 44
 
@@ -261,9 +262,12 @@ Item {
                             id: tabMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+                            acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                             onClicked: mouse => {
-                                if (mouse.button === Qt.MiddleButton)
+                                if (mouse.button === Qt.RightButton)
+                                    Nav.openTabMenu(tabMenu, bar, mapToItem(bar, mouse.x, mouse.y),
+                                                    bar.sessions, bar.currentSessionId, tab.modelData.window_id);
+                                else if (mouse.button === Qt.MiddleButton)
                                     Workspace.runAction("client.tab.close", JSON.stringify({ window_id: tab.modelData.window_id }));
                                 else {
                                     if (!tab.active || Nav.pending) Nav.focusWindow(bar.currentSessionId, tab.modelData.window_id);
@@ -326,6 +330,7 @@ Item {
         spacing: 4
         IconButton {
             id: eye
+            visible: !Desktop.quick
             icon: "eye"
             active: activityPopover.opened
             // `visible`, not `opened`: it's true while the popover animates in.
@@ -343,6 +348,8 @@ Item {
         IconButton { icon: "plus"; iconSize: 17; onClicked: Nav.run("client.tab.new") }
     }
 
+    readonly property bool activityOpen: activityPopover.visible
+    function moveActivity(delta) { activityPopover.moveSelection(delta); }
     function toggleActivity() {
         if (activityPopover.visible) activityPopover.close();
         else activityPopover.openUnder(eye);

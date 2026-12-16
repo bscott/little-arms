@@ -27,6 +27,10 @@ class TerminalItem : public QQuickItem
     Q_PROPERTY(QString fontFamily READ fontFamily WRITE setFontFamily NOTIFY fontChanged)
     Q_PROPERTY(qreal fontSize READ fontSize WRITE setFontSize NOTIFY fontChanged)
     Q_PROPERTY(QString fontStyle READ fontStyle WRITE setFontStyle NOTIFY fontChanged)
+    Q_PROPERTY(QString boldFace MEMBER m_boldFace NOTIFY textStyleChanged)
+    Q_PROPERTY(QString italicFace MEMBER m_italicFace NOTIFY textStyleChanged)
+    Q_PROPERTY(QString boldItalicFace MEMBER m_boldItalicFace NOTIFY textStyleChanged)
+    Q_PROPERTY(bool boldBright MEMBER m_boldBright NOTIFY textStyleChanged)
     Q_PROPERTY(int fontWeight READ fontWeight WRITE setFontWeight NOTIFY fontChanged)
     Q_PROPERTY(int lineHeightPercent READ lineHeightPercent WRITE setLineHeightPercent NOTIFY fontChanged)
     Q_PROPERTY(qreal characterSpacing READ characterSpacing WRITE setCharacterSpacing NOTIFY fontChanged)
@@ -36,10 +40,16 @@ class TerminalItem : public QQuickItem
     Q_PROPERTY(bool improveTextContrast READ improveTextContrast WRITE setImproveTextContrast NOTIFY colorsChanged)
     Q_PROPERTY(bool forceThemePalette READ forceThemePalette WRITE setForceThemePalette NOTIFY colorsChanged)
     Q_PROPERTY(QString cursorStyle READ cursorStyle WRITE setCursorStyle NOTIFY colorsChanged)
+    Q_PROPERTY(qreal cursorThickness MEMBER m_cursorThickness NOTIFY cursorAppearanceChanged)
+    Q_PROPERTY(bool cursorRounded MEMBER m_cursorRounded NOTIFY cursorAppearanceChanged)
+    Q_PROPERTY(bool cursorSmooth MEMBER m_cursorSmooth NOTIFY cursorAppearanceChanged)
     Q_PROPERTY(QString cursorBlinkSpeed READ cursorBlinkSpeed WRITE setCursorBlinkSpeed NOTIFY colorsChanged)
     Q_PROPERTY(int cursorBlinkIntervalMs READ cursorBlinkIntervalMs WRITE setCursorBlinkIntervalMs NOTIFY colorsChanged)
     Q_PROPERTY(bool cursorStyleForced READ cursorStyleForced WRITE setCursorStyleForced NOTIFY colorsChanged)
     Q_PROPERTY(bool copyOnSelect READ copyOnSelect WRITE setCopyOnSelect NOTIFY colorsChanged)
+    Q_PROPERTY(bool copyMode READ copyMode NOTIFY copyModeChanged)
+    Q_PROPERTY(qreal scrollPosition READ scrollPosition NOTIFY scrollbarChanged)
+    Q_PROPERTY(qreal scrollSize READ scrollSize NOTIFY scrollbarChanged)
     Q_PROPERTY(QString selectionForegroundMode READ selectionForegroundMode WRITE setSelectionForegroundMode NOTIFY colorsChanged)
     Q_PROPERTY(QColor selectionForeground READ selectionForeground WRITE setSelectionForeground NOTIFY colorsChanged)
     Q_PROPERTY(bool selectionRoundedCorners READ selectionRoundedCorners WRITE setSelectionRoundedCorners NOTIFY colorsChanged)
@@ -133,9 +143,16 @@ public:
     qreal cellWidth() const { return m_cellWidth; }
     qreal cellHeight() const { return m_cellHeight; }
     bool alternateScreen() const { return m_alternateScreen; }
+    bool copyMode() const { return bool(m_copy); }
+    qreal scrollPosition() const { return m_scrollPosition; }
+    qreal scrollSize() const { return m_scrollSize; }
 
+    Q_INVOKABLE bool enterCopyMode();
+    Q_INVOKABLE void scrollToPosition(qreal position);
     Q_INVOKABLE void scrollToBottom();
-    Q_INVOKABLE void scrollPages(int pages);
+    Q_INVOKABLE void scrollToTop();
+    Q_INVOKABLE void scrollLines(qreal lines);
+    Q_INVOKABLE void scrollPages(qreal pages);
     // Input that didn't come through a key event (a paste from the menu or
     // a shortcut): back to the live view, and the cursor solid, as typing.
     Q_INVOKABLE void userInput();
@@ -184,11 +201,15 @@ signals:
     void pressed();
     void blockIdChanged();
     void fontChanged();
+    void textStyleChanged();
+    void cursorAppearanceChanged();
     void colorsChanged();
     void activeChanged();
     void interceptKeysChanged();
     void gridChanged();
     void alternateScreenChanged();
+    void copyModeChanged();
+    void scrollbarChanged();
     // A key for `client.key`, as the JSON `key` object Rex expects.
     void keyInput(const QString &keyJson);
     // Text to type as-is: an input method's commit.
@@ -204,6 +225,7 @@ signals:
     // The wheel moved this terminal (scrollback, a program, alternate
     // scroll): the user is using it.
     void scrolled();
+    void sideSwipe(bool right, bool alt);
     // A mouse press, release or motion for `block.event` (type "mouse")
     // while a program is tracking the mouse. Shift bypasses it.
     void mouseInput(const QString &payloadJson);
@@ -259,6 +281,9 @@ private:
     QRectF imCursorRect() const;
     void updateMetrics();
     void updateGrid();
+    void scrollViewport(GhosttyTerminalScrollViewportTag tag, int lines = 0);
+    void copyModeKey(int key, Qt::KeyboardModifiers mods, int wheelRows = 0);
+    void leaveCopyMode(bool yank = false);
     void releaseCore();
     // The mouse tracking mode a program turned on: 0 (none), 9 (X10),
     // 1000 (normal), 1002 (button motion) or 1003 (any motion).
@@ -299,6 +324,8 @@ private:
 
     QString m_blockId;
     std::shared_ptr<TerminalCore> m_core;
+    struct CopyMode;
+    std::unique_ptr<CopyMode> m_copy;
     uint64_t m_renderedSerial = 0; // terminalSerial last synced into this item's scene graph
     GhosttyRenderState m_renderState = nullptr;
     GhosttyRenderStateRowIterator m_rowIterator = nullptr;
@@ -306,6 +333,8 @@ private:
 
     QFont m_font;
     QString m_fontStyle;
+    QString m_boldFace, m_italicFace, m_boldItalicFace;
+    bool m_boldBright = false;
     int m_fontWeight = 400;
     int m_lineHeightPercent = 0;
     qreal m_characterSpacing = 0;
@@ -315,6 +344,9 @@ private:
     bool m_improveTextContrast = true;
     bool m_forceThemePalette = false;
     QString m_cursorStyle = QStringLiteral("block");
+    qreal m_cursorThickness = 2;
+    bool m_cursorRounded = false;
+    bool m_cursorSmooth = false;
     QString m_cursorBlinkSpeed = QStringLiteral("normal");
     int m_cursorBlinkIntervalMs = 530;
     bool m_cursorStyleForced = false;
@@ -339,14 +371,19 @@ private:
     qreal m_cellHeight = 16;
     qreal m_ascent = 12;
     int m_columns = 0;
+    qreal m_scrollPosition = 0;
+    qreal m_scrollSize = 1;
     int m_rows = 0;
     QPointF m_cursorPos;
     QString m_preedit;
+    bool m_deadKey = false;
     // The cursor rectangle the input method was last told about.
     QRectF m_imCursorRect;
     // Wheel lines and columns not yet a whole one.
     qreal m_wheelAccum = 0;
     qreal m_wheelAccumX = 0;
+    qreal m_swipeDistance = 0;
+    bool m_swiped = false;
     // Buttons whose press went to the program, so their release does too.
     Qt::MouseButtons m_reportedButtons;
     QPoint m_lastMouseCell{-1, -1};
