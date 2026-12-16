@@ -215,7 +215,7 @@ Flickable {
                 SettingButton {
                     text: "Installation Guide"
                     icon: "external-link"
-                    onClicked: Qt.openUrlExternally(Remote.rexInstallUrl)
+                    onClicked: Qt.openUrlExternally(Remote.localRexInstallUrl)
                 }
             }
             SettingRow {

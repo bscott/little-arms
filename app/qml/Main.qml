@@ -1683,7 +1683,7 @@ Window {
                         text: "Install Rex"
                         icon: "external-link"
                         primary: true
-                        onClicked: Qt.openUrlExternally(Remote.rexInstallUrl)
+                        onClicked: Qt.openUrlExternally(Remote.localRexInstallUrl)
                     }
                     SettingButton {
                         text: "Retry"

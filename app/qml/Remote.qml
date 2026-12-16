@@ -13,6 +13,7 @@ QtObject {
     readonly property var remoteHosts: hosts.filter(h => !h.local)
     readonly property bool hasRemotes: remoteHosts.length > 0
     readonly property string rexInstallUrl: "https://www.superlogical.com/rex/docs/installation"
+    readonly property string localRexInstallUrl: "https://www.superlogical.com/rex/docs/linux/installation#install"
 
     // Built-in Tailscale on the local server, or null when it can't run it.
     // A call's own result shows until the next status event replaces it.

@@ -19,15 +19,23 @@ A native Linux desktop client for [Rex](https://www.superlogical.com/rex/docs/),
 
 ## Installing
 
-Little Arms is a client only and requires a Rex server (either installed locally or reachable on a remote host). The Rex server is not distributed in public package repositories — follow the [Rex installation guide](https://www.superlogical.com/rex/docs/installation) (account sign-in required) to install it.
+Little Arms starts your local Rex server when needed. Install `rex` separately using the steps below or the [Rex Linux guide](https://www.superlogical.com/rex/docs/linux/installation#install). If you already have a remote server, you can skip the local server and launch with `REX_SERVER=ssh://user@host little-arms`.
 
 ### Omarchy
 
-Install `little-arms` from the Omarchy package repository:
+Install the client from the Omarchy package repository.
 
 ```sh
-sudo pacman -S little-arms
+sudo pacman -S --needed little-arms
 ```
+
+For local sessions, run the [official Rex installer](https://www.superlogical.com/rex/docs/linux/installation#omarchy). It detects Omarchy, adds Rex’s signed repository and refreshes only that repository’s package list. Installing Rex this way avoids a full system upgrade.
+
+```sh
+curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh
+```
+
+`omarchy update` keeps Rex current. If `omarchy refresh pacman` or `omarchy channel set` removes the Rex repository, rerun the installer to restore updates.
 
 ### Arch Linux
 
@@ -49,10 +57,16 @@ Run it without installing:
 nix run github:ryanrhughes/little-arms
 ```
 
-Install it into your user profile:
+Install Little Arms into your user profile with flakes enabled. Older versions of Nix use `nix profile install` in place of `nix profile add`.
 
 ```sh
-nix profile install github:ryanrhughes/little-arms
+nix profile add github:ryanrhughes/little-arms
+```
+
+For local sessions, add [Rex’s stable package](https://www.superlogical.com/rex/docs/linux/installation#nix-and-nixos) to the same profile.
+
+```sh
+nix profile add https://pkgs.superlogical.com/rex/nix/stable.tar.gz
 ```
 
 On NixOS, add the flake as an input and the package to your system:
