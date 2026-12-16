@@ -19,7 +19,7 @@ A native Linux desktop client for [Rex](https://www.superlogical.com/rex/docs/),
 
 ## Installing
 
-Little Arms starts your local Rex server when needed. Install `rex` separately using the steps below or the [Rex Linux guide](https://www.superlogical.com/rex/docs/linux/installation#install). If you already have a remote server, you can skip the local server and launch with `REX_SERVER=ssh://user@host little-arms`.
+Little Arms starts your local Rex server when needed. See the steps below or the [Rex Linux guide](https://www.superlogical.com/rex/docs/linux/installation#install) for setup. To use a remote server directly, launch with `REX_SERVER=ssh://user@host little-arms`.
 
 ### Omarchy
 
@@ -29,7 +29,9 @@ Install the client from the Omarchy package repository.
 sudo pacman -S --needed little-arms
 ```
 
-For local sessions, run the [official Rex installer](https://www.superlogical.com/rex/docs/linux/installation#omarchy). It detects Omarchy, adds Rex’s signed repository and refreshes only that repository’s package list. Installing Rex this way avoids a full system upgrade.
+If pacman announces automatic Rex setup, wait for it to finish before opening Little Arms. The package runs [Superlogical’s installer](https://www.superlogical.com/rex/docs/linux/installation#omarchy) in the background after pacman exits. It adds Rex’s signed repository and refreshes only that repository’s package list. Check progress with `journalctl -u little-arms-install-rex`.
+
+If your package lacks automatic setup or the download failed, you can run the installer yourself.
 
 ```sh
 curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh
