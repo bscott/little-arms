@@ -14,6 +14,19 @@ QtObject {
     readonly property bool hasRemotes: remoteHosts.length > 0
     readonly property string rexInstallUrl: "https://www.superlogical.com/rex/docs/installation"
     readonly property string localRexInstallUrl: "https://www.superlogical.com/rex/docs/linux/installation#install"
+    readonly property bool canInstallRex: !!localHost?.missing && Workspace.canInstallRex()
+    property bool installingRex: false
+    property string installError: ""
+    readonly property string installDescription: installingRex
+        ? "Waiting for administrator approval and installation to finish…"
+        : "Little Arms will ask for administrator approval to add Superlogical’s signed repository and install Rex."
+
+    function installRex() {
+        if (!canInstallRex || installingRex) return;
+        installError = "";
+        installingRex = true;
+        Workspace.installRex();
+    }
 
     // Built-in Tailscale on the local server, or null when it can't run it.
     // A call's own result shows until the next status event replaces it.
@@ -103,6 +116,11 @@ QtObject {
 
     property Connections replies: Connections {
         target: Workspace
+        function onRexInstallFinished(error) {
+            remote.installingRex = false;
+            remote.installError = error;
+            if (!error && remote.localHost?.missing) Workspace.retryHost("local");
+        }
         function onReply(id, ok, json) {
             const cb = remote.pending[id];
             if (!cb) return;
