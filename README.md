@@ -29,9 +29,17 @@ Install the client from the Omarchy package repository.
 sudo pacman -S --needed little-arms
 ```
 
-Open Little Arms. If Rex is missing, choose **Install Rex** and approve the system prompt. The Omarchy helper adds [Superlogical’s signed Rex repository](https://www.superlogical.com/rex/docs/linux/installation#omarchy), refreshes only that repository’s package list and installs Rex. Little Arms reconnects when setup finishes.
+Starting with `little-arms 0.2.0-3`, an interactive install with pacman or yay asks whether to install Rex if it’s missing. You’ll also get this prompt when upgrading from `0.2.0-2`. Press Enter to skip it. Unattended installs skip it automatically.
 
-Choose **Not Now** to skip setup. You can install Rex later in **Settings → Server**. If you have an older package without the prompt, you can run Superlogical’s installer yourself.
+Type `y` to install Rex after pacman finishes. The helper installs Rex from [Superlogical’s signed repository](https://www.superlogical.com/rex/docs/linux/installation#omarchy) and enables that repository for updates. It refreshes only the Rex package list. Follow progress with `journalctl -fu little-arms-install-rex`.
+
+To install Rex later or retry with `0.2.0-3` or newer, run the packaged helper.
+
+```sh
+sudo /usr/lib/little-arms/install-rex
+```
+
+If you have an older package and automatic setup failed or was unavailable, you can run Superlogical’s installer directly.
 
 ```sh
 curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh

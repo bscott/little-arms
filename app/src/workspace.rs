@@ -26,9 +26,6 @@ use tokio::task::AbortHandle;
 
 use crate::terminal_ffi;
 
-const REX_INSTALLER: &str = "/usr/lib/little-arms/install-rex";
-const PKEXEC: &str = "/usr/bin/pkexec";
-
 #[cxx_qt::bridge]
 pub mod qobject {
     unsafe extern "C++" {
@@ -211,15 +208,6 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "probeSshAgent"]
         fn probe_ssh_agent(&self, id: &QString, mode: &QString, custom_path: &QString);
-        #[qinvokable]
-        #[cxx_name = "canInstallRex"]
-        fn can_install_rex(&self) -> bool;
-        #[qinvokable]
-        #[cxx_name = "installRex"]
-        fn install_rex(&self);
-        #[qsignal]
-        #[cxx_name = "rexInstallFinished"]
-        fn rex_install_finished(self: Pin<&mut Workspace>, error: QString);
         /// Stop the local Rex server via `rex server stop`.
         #[qinvokable]
         #[cxx_name = "stopLocalServer"]
@@ -624,27 +612,6 @@ impl qobject::Workspace {
             let _ = qt.queue(move |ws| {
                 ws.reply(QString::from(&req_id), true, QString::from(&body));
             });
-        });
-    }
-    pub fn can_install_rex(&self) -> bool {
-        use std::os::unix::fs::PermissionsExt;
-        [REX_INSTALLER, PKEXEC, "/usr/bin/omarchy-update-pacman-guard"].iter().all(|path| {
-            std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-    }
-    pub fn install_rex(&self) {
-        // Only the local UI can request this. No server-provided paths or
-        // arguments cross the privilege boundary. Polkit handles authentication.
-        let qt = self.qt_thread();
-        std::thread::spawn(move || {
-            let result = std::process::Command::new(PKEXEC).args(["--disable-internal-agent", REX_INSTALLER]).status();
-            let error = match result {
-                Ok(status) if status.success() => "",
-                Ok(status) if status.code() == Some(126) => "Installation cancelled.",
-                Ok(status) if status.code() == Some(127) => "Couldn’t get administrator approval. Try again or use the installation guide.",
-                _ => "Couldn’t install Rex. Run sudo /usr/lib/little-arms/install-rex in a terminal for details.",
-            };
-            let _ = qt.queue(move |ws| ws.rex_install_finished(QString::from(error)));
         });
     }
     pub fn stop_local_server(&self, id: &QString, endpoint: &QString) {

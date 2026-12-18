@@ -1585,19 +1585,13 @@ Window {
         MouseArea { anchors.fill: parent; onClicked: Workspace.retryHost(Workspace.hostKey) }
     }
 
-    Flickable {
+    Item {
         id: emptyState
         anchors.fill: panes
         visible: !root.view
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        contentWidth: width
-        contentHeight: Math.max(height, emptyColumn.implicitHeight + 32)
 
         readonly property bool isConnecting: Workspace.status === "connecting" || !Workspace.status
         readonly property bool isMissingServer: Workspace.status === "missing_server"
-        property bool installDeclined: false
-        readonly property bool offerInstall: isMissingServer && Remote.canInstallRex && (!installDeclined || Remote.installingRex)
         readonly property bool noSessions: Workspace.status === "connected" && !root.sessions.length && !Desktop.quick
         readonly property bool chooseSession: Workspace.status === "connected" && root.sessions.length > 0 && !Desktop.quick
         readonly property string errorDetail: {
@@ -1606,13 +1600,11 @@ Window {
         }
 
         Column {
-            id: emptyColumn
             anchors.centerIn: parent
-            width: Math.min(460, Math.max(0, parent.width - 32))
+            width: Math.min(460, Math.max(0, parent.width - 48))
             spacing: 14
 
             Image {
-                visible: !emptyState.isMissingServer || emptyState.height >= 420
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: 56
                 height: 56
@@ -1658,8 +1650,7 @@ Window {
                     width: parent.width
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
-                    text: emptyState.offerInstall ? (Remote.installingRex ? "Installing Rex…" : "Rex isn’t installed. Install it now?")
-                        : emptyState.isMissingServer ? "Rex server isn’t installed" : "Couldn’t reach the Rex server"
+                    text: emptyState.isMissingServer ? "Rex server isn’t installed" : "Couldn’t reach the Rex server"
                     textFormat: Text.PlainText
                     color: Style.t.text
                     font.family: Style.uiFont
@@ -1672,13 +1663,9 @@ Window {
                     width: parent.width
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
-                    text: {
-                        if (!emptyState.isMissingServer)
-                            return emptyState.errorDetail || "Check that the Rex server is running and try again.";
-                        if (emptyState.offerInstall) return Remote.installDescription;
-                        if (Remote.canInstallRex) return "You can install Rex later in Server Settings or follow the installation guide.";
-                        return "Little Arms needs a Rex server to run and persist your terminal sessions. Follow the Rex installation guide to set it up, then retry.";
-                    }
+                    text: emptyState.isMissingServer
+                        ? "Little Arms needs a Rex server to run and persist your terminal sessions. Follow the Rex installation guide to set it up, then retry."
+                        : (emptyState.errorDetail || "Check that the Rex server is running and try again.")
                     textFormat: Text.PlainText
                     color: Style.t.textSecondary
                     font.family: Style.uiFont
@@ -1687,52 +1674,24 @@ Window {
                     renderType: Text.NativeRendering
                 }
 
-                Text {
-                    visible: emptyState.offerInstall && !!Remote.installError
-                    width: parent.width
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.Wrap
-                    text: Remote.installError
-                    textFormat: Text.PlainText
-                    color: Style.t.text
-                    font.family: Style.uiFont
-                    font.pixelSize: 13
-                }
-
-                Grid {
+                Row {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    columns: parent.width < 400 ? 1 : 3
-                    horizontalItemAlignment: Grid.AlignHCenter
                     spacing: 8
 
                     SettingButton {
-                        visible: emptyState.offerInstall
-                        enabled: !Remote.installingRex
-                        text: "Install Rex"
-                        primary: true
-                        onClicked: Remote.installRex()
-                    }
-                    SettingButton {
-                        visible: emptyState.offerInstall && !Remote.installingRex
-                        text: "Not Now"
-                        onClicked: emptyState.installDeclined = true
-                    }
-                    SettingButton {
                         visible: emptyState.isMissingServer
-                        text: "Installation Guide"
+                        text: "Install Rex"
                         icon: "external-link"
-                        primary: !emptyState.offerInstall
+                        primary: true
                         onClicked: Qt.openUrlExternally(Remote.localRexInstallUrl)
                     }
                     SettingButton {
-                        visible: !emptyState.offerInstall
                         text: "Retry"
                         icon: "refresh-cw"
                         primary: !emptyState.isMissingServer
                         onClicked: Workspace.retryHost(Workspace.hostKey || "local")
                     }
                     SettingButton {
-                        visible: !emptyState.offerInstall
                         text: "Server Settings"
                         icon: "server"
                         onClicked: settingsWindow.show("server")

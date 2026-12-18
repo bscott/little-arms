@@ -67,28 +67,4 @@ for (const value of [false, true, 'false', 'true']) {
   w.openLinkedSession();
   assert.deepEqual(w.target, ['session:1234', 'b']);
 }
-{
-  const remote = qml('Remote');
-  const context = vm.createContext({
-    canInstallRex: false, installingRex: false, installError: '', localHost: {missing: true},
-    requests: 0, retries: [],
-    Workspace: {installRex: () => context.requests++, retryHost: host => context.retries.push(host)},
-  });
-  context.remote = context;
-  vm.runInContext([method(remote, 'installRex'), method(remote, 'onRexInstallFinished')].join('\n'), context);
-  context.installRex();
-  assert.equal(context.requests, 0);
-  context.canInstallRex = true;
-  context.installRex();
-  context.installRex();
-  assert.equal(context.requests, 1);
-  context.onRexInstallFinished('Cancelled');
-  assert.equal(context.installError, 'Cancelled');
-  assert.deepEqual(context.retries, []);
-  context.installRex();
-  assert.equal(context.requests, 2);
-  assert.equal(context.installError, '');
-  context.onRexInstallFinished('');
-  assert.deepEqual(context.retries, ['local']);
-}
-console.log('Desktop link approval, Quick Terminal preferences, session links and Rex installation passed.');
+console.log('Desktop link approval, Quick Terminal preferences and host-specific session links passed.');

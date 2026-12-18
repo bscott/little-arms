@@ -211,16 +211,8 @@ Flickable {
             SettingRow {
                 visible: page.missingServer
                 title: "Install Rex"
-                desc: Remote.canInstallRex ? Remote.installDescription : "Follow the Rex installation guide to install the local server, then click Retry."
-                problem: Remote.installError
+                desc: "Follow the Rex installation guide to install the local server, then click Retry."
                 SettingButton {
-                    visible: Remote.canInstallRex
-                    enabled: !Remote.installingRex
-                    text: Remote.installingRex ? "Installing…" : "Install Rex"
-                    onClicked: Remote.installRex()
-                }
-                SettingButton {
-                    visible: !Remote.canInstallRex
                     text: "Installation Guide"
                     icon: "external-link"
                     onClicked: Qt.openUrlExternally(Remote.localRexInstallUrl)
