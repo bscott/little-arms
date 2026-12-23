@@ -142,6 +142,7 @@ Settings {
     property real inactiveWindowOpacity: 1
     property string lastSessionId: ""
     property string collapsedSessions: "[]"
+    property string collapsedHosts: "[]"
     property bool sidebarShowsActivity: false
     property bool sidebarOnlyOnlineHosts: false
 }

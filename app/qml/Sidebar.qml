@@ -52,6 +52,7 @@ Item {
     property string filter: ""
     property bool filtering: false
     property var collapsed: JSON.parse(Prefs.collapsedSessions || "[]")
+    property var collapsedHosts: JSON.parse(Prefs.collapsedHosts || "[]")
     readonly property bool showingActivity: Prefs.sidebarShowsActivity
     readonly property bool activityFocused: visible && showingActivity && filterInput.activeFocus
     function moveActivity(delta) { activity.moveSelection(delta); }
@@ -93,7 +94,7 @@ Item {
         if (p.x < 0 || p.y < 0 || p.x >= list.width || p.y >= list.height) return "";
         for (let i = 0; i < sessionGroups.count; ++i) {
             const g = sessionGroups.itemAt(i);
-            if (!g || !g.visible || g.sid === source.sid || g.modelData.host !== source.modelData.host) continue;
+            if (!g || !g.visible || g.hostCollapsed || g.sid === source.sid || g.modelData.host !== source.modelData.host) continue;
             const y = g.mapFromItem(list, p.x, p.y).y;
             if (y >= 0 && y < g.height) return g.sid;
         }
@@ -107,11 +108,24 @@ Item {
         const h = Remote.host(key);
         return !Prefs.sidebarOnlyOnlineHosts || !h || h.local || h.state === "online";
     }
+    // Only a host with a header can be folded, or its sessions would vanish
+    // with no way back. A filter looks inside folded hosts.
+    function isHostCollapsed(key) {
+        return Remote.hasRemotes && !filter && collapsedHosts.indexOf(key) >= 0;
+    }
+    function toggleHostCollapsed(key) {
+        const next = collapsedHosts.filter(x => x !== key);
+        if (next.length === collapsedHosts.length) next.push(key);
+        Prefs.collapsedHosts = JSON.stringify(next);
+    }
     function hostMenu(h, item, x, y) {
         const items = [
             { title: "New Session", icon: "gallery-vertical-end", enabled: h.state === "online",
               run: () => Nav.run("session.new", { host: h.key }) },
         ];
+        if (item.collapsible)
+            items.push({ title: item.collapsed ? "Expand Host" : "Collapse Host", icon: item.collapsed ? "chevron-down" : "chevron-right",
+                         run: () => sidebar.toggleHostCollapsed(h.key) });
         if (!h.local) {
             items.push({ title: "Reconnect", icon: "refresh-cw", enabled: h.state !== "online", run: () => Workspace.retryHost(h.key) });
             items.push({ separator: true });
@@ -149,6 +163,9 @@ Item {
         width: parent ? parent.width : 0
         height: 28
         readonly property bool online: !!host && (host.local || host.state === "online")
+        readonly property int sessionCount: host && owner ? owner.sessions.filter(s => s.host === host.key).length : 0
+        readonly property bool collapsible: sessionCount > 0 && !owner.filter
+        readonly property bool collapsed: collapsible && owner.isHostCollapsed(host.key)
         HoverHandler { id: hhHover }
         Icon {
             id: hhIcon
@@ -168,6 +185,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             text: Actions.escapeHtml(Remote.hostName(hh.host)) + (hh.host && !hh.online ? "  <font color=\"" + Style.t.textTertiary + "\">"
                   + Actions.escapeHtml(Remote.stateLabel(hh.host)) + "</font>" : "")
+                  + (hh.collapsed ? "  <font color=\"" + Style.t.textTertiary + "\">" + hh.sessionCount + "</font>" : "")
             textFormat: Text.StyledText
             elide: Text.ElideRight
             color: hh.online ? Style.t.text : Style.t.textSecondary
@@ -192,6 +210,7 @@ Item {
             onClicked: mouse => {
                 if (mouse.button === Qt.RightButton) hh.owner.hostMenu(hh.host, hh, mouse.x, mouse.y);
                 else if (!hh.online) Workspace.retryHost(hh.host.key);
+                else if (hh.collapsible) hh.owner.toggleHostCollapsed(hh.host.key);
             }
         }
         Row {
@@ -199,13 +218,23 @@ Item {
             anchors.right: parent.right
             anchors.rightMargin: 12
             anchors.verticalCenter: parent.verticalCenter
-            opacity: hhHover.hovered ? 1 : 0
-            Behavior on opacity { NumberAnimation { duration: Style.ms(100) } }
             IconButton {
+                opacity: hhHover.hovered ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: Style.ms(100) } }
                 implicitWidth: 22; implicitHeight: 22; iconSize: 14
                 icon: hh.online ? "circle-plus" : "refresh-cw"
                 onClicked: hh.online ? Nav.run("session.new", { host: hh.host.key })
                                      : Workspace.retryHost(hh.host.key)
+            }
+            // A folded host keeps its chevron, so it doesn't look empty.
+            IconButton {
+                visible: hh.collapsible
+                opacity: hhHover.hovered || hh.collapsed ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: Style.ms(100) } }
+                implicitWidth: 22; implicitHeight: 22; iconSize: 14
+                icon: "chevron-down"
+                rotation: hh.collapsed ? -90 : 0
+                onClicked: hh.owner.toggleHostCollapsed(hh.host.key)
             }
         }
     }
@@ -388,7 +417,9 @@ Item {
                     readonly property string sid: modelData.session_id
                     readonly property bool collapsed: sidebar.isCollapsed(sid)
                     readonly property bool firstOfHost: index === 0 || sidebar.sessions[index - 1].host !== modelData.host
-                    visible: sidebar.hostShown(modelData.host)
+                    readonly property bool hostCollapsed: sidebar.isHostCollapsed(modelData.host)
+                    // The first group of a folded host stays, to carry the host's header.
+                    visible: sidebar.hostShown(modelData.host) && (!hostCollapsed || firstOfHost)
                     width: groups.width
                     spacing: 2
 
@@ -401,6 +432,7 @@ Item {
                     // Session header: its label, with new-tab and collapse on hover.
                     Item {
                         id: header
+                        visible: !group.hostCollapsed
                         width: parent.width
                         height: 26
                         HoverHandler { id: headerHover }
@@ -474,7 +506,7 @@ Item {
                     }
 
                     Repeater {
-                        model: group.collapsed ? [] : (group.modelData.windows || [])
+                        model: group.collapsed || group.hostCollapsed ? [] : (group.modelData.windows || [])
                         delegate: Rectangle {
                             id: row
                             required property var modelData

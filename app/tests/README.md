@@ -14,6 +14,10 @@ The native test uses Qt’s offscreen clipboard and synthetic files; it doesn’
 
 For a desktop check, use a disposable Rex terminal and a non-sensitive photo. Copy the file in your file manager, copy its path as text, then copy a crop from an editor. Expect the original bytes, only the path text, and only the cropped pixels, respectively. Try both the shortcut and the pane menu. Each upload should insert one path without Enter or an image dialog, and switching panes must never redirect it. See [Image paste](../../README.md#image-paste) for limits and caveats.
 
+# Collapsing hosts
+
+`app/tests/sidebar-hosts.test.sh` loads the real sidebar offscreen with made-up hosts and clicks through it. It needs `qmltestrunner` from Qt 6 but no build of the app. Set `SHOTS` to a directory to keep pictures.
+
 # Terminal rendering and input
 
 Run `app/tests/terminal-item.test.sh` after `cargo build --locked` creates the CXX bridge headers. The test uses a private offscreen Qt window and clipboard. It checks cursor and ANSI colors in rendered pixels, keyboard copy mode, IME input, trackpad gestures and scrolling through real Ghostty history.
