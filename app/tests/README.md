@@ -10,7 +10,7 @@ node app/tests/clipboard-reentrancy.test.js
 node app/tests/desktop-qml.test.js
 ```
 
-The native test uses Qt’s offscreen clipboard and synthetic files; it doesn’t read your desktop clipboard. The Node tests exercise the QML handlers with mock objects. The desktop test covers link approval, Quick Terminal settings read back from INI strings and matching session IDs on different hosts.
+The native test uses Qt’s offscreen clipboard and synthetic files; it doesn’t read your desktop clipboard. The Node tests exercise the QML handlers with mock objects. The desktop test covers link approval, Quick Terminal settings read back from INI strings, matching session IDs on different hosts and renaming a tab from its menu.
 
 For a desktop check, use a disposable Rex terminal and a non-sensitive photo. Copy the file in your file manager, copy its path as text, then copy a crop from an editor. Expect the original bytes, only the path text, and only the cropped pixels, respectively. Try both the shortcut and the pane menu. Each upload should insert one path without Enter or an image dialog, and switching panes must never redirect it. See [Image paste](../../README.md#image-paste) for limits and caveats.
 

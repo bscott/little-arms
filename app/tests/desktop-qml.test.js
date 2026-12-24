@@ -67,4 +67,44 @@ for (const value of [false, true, 'false', 'true']) {
   w.openLinkedSession();
   assert.deepEqual(w.target, ['session:1234', 'b']);
 }
-console.log('Desktop link approval, Quick Terminal preferences and host-specific session links passed.');
+// Rename Tab… in a tab's menu renames that tab, not the one showing.
+{
+  const palette = qml('CommandPalette');
+  const rename = (sessionId, windowId, closed) => {
+    const tab = (id, label) => ({window_id: id, label});
+    const sessions = [
+      {host: 'a', host_online: true, session_id: 's1', active_window_id: 'w1', windows: [tab('w1', 'shell'), tab('w2', 'logs')]},
+      {host: 'b', host_online: true, session_id: 's2', active_window_id: 'w3', windows: [tab('w3', 'build')]},
+    ];
+    const sent = [];
+    const query = {text: '', selectAll() {}, forceActiveFocus() {}};
+    const commandPalette = vm.createContext({
+      Workspace: {hostKey: 'a', runAction: (name, args) => sent.push([name, JSON.parse(args)])},
+      Actions: {windowLabel: w => w ? w.label : ''},
+      sessions, currentSessionId: 's1', targetSessionId: '', targetWindowId: '', query, rebuild() {}, hide() {},
+    });
+    Object.defineProperty(commandPalette, 'inputPage', {get: () => commandPalette.page === 'rename-tab'});
+    vm.runInContext(['sessionById', 'currentSession', 'activeWindow', 'show', 'activate']
+      .map(name => method(palette, name)).join('\n'), commandPalette);
+    const main = vm.createContext({
+      Desktop: {quick: false}, Actions: {}, topBar: {closeActivity() {}}, commandPalette, Nav: {},
+    });
+    vm.runInContext(method(qml('Main'), 'run'), main);
+    const nav = vm.createContext({Nav: {run: (name, args) => main.run(name, args)}});
+    vm.runInContext(method(qml('Nav'), 'openTabMenu'), nav);
+    const menu = {openAt() {}};
+    nav.openTabMenu(menu, null, {x: 0, y: 0}, sessions, sessionId, windowId);
+    if (closed) sessions[0].windows.pop();
+    menu.items.find(item => item.title === 'Rename Tab…').run();
+    const was = query.text;
+    query.text = 'new name';
+    commandPalette.activate(-1);
+    assert.deepEqual(sent, [['client.tab.rename', {session_id: sessionId, window_id: windowId, label: 'new name'}]]);
+    return was;
+  };
+  assert.equal(rename('s1', 'w2'), 'logs');
+  assert.equal(rename('s2', 'w3'), 'build');
+  // Closed while its menu was open: Rex is still asked for that tab.
+  assert.equal(rename('s1', 'w2', true), '');
+}
+console.log('Desktop link approval, Quick Terminal preferences, host-specific session links and tab renaming passed.');

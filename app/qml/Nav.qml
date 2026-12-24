@@ -28,6 +28,7 @@ QtObject {
         if (!source) return;
         const args = { session_id: sessionId, window_id: windowId };
         menu.items = [
+            { title: "Rename Tab…", icon: "pencil", enabled: source.host_online, run: () => Nav.run("client.tab.rename", args) },
             { title: "Move to Session…", icon: "gallery-vertical-end",
               enabled: source.host_online && sessions.some(s => s.host === source.host && s.session_id !== sessionId),
               run: () => Nav.run("client.tab.move_to_session", args) },

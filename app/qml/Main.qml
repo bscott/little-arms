@@ -1133,6 +1133,11 @@ Window {
             root.visibility = root.visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen;
             return;
         case "session.switch": openSessionPicker(); return;
+        case "client.tab.rename":
+            // A menu's Rename Tab… names the tab but not yet its new name.
+            if (args && args.label !== undefined) break;
+            commandPalette.show("rename-tab", args && args.session_id, args && args.window_id);
+            return;
         case "session.collapse":
         case "session.expand":
         case "session.collapse_others": {

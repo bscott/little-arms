@@ -77,9 +77,11 @@ Item {
             const s = sessionById(targetSessionId);
             query.text = s ? s.label : "";
         } else if (page === "rename-tab") {
-            const w = activeWindow();
-            targetWindowId = w ? w.window_id : "";
-            query.text = Actions.windowLabel(w);
+            // The tab a menu named, even if it has just closed (the rename
+            // is then refused), else the one showing in that session.
+            const s = sessionById(targetSessionId);
+            targetWindowId = windowId || (s && s.active_window_id) || "";
+            query.text = Actions.windowLabel(s && (s.windows || []).find(w => w.window_id === targetWindowId));
         } else {
             query.text = "";
         }
